@@ -2,6 +2,7 @@
 mod anim;
 mod gpu;
 mod model;
+mod tracking;
 mod vrm;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ struct App {
     model: model::Model,
     yaw: f32,
     start: Instant,
+    track: Option<tracking::Shared>,
+    connected: bool,
     frame_time: Duration,
     gfx: Option<Gfx>,
     next_frame: Instant,
@@ -74,7 +77,22 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let t0 = Instant::now();
-                g.anim.demo(&self.model, self.start.elapsed().as_secs_f32());
+                let time = self.start.elapsed().as_secs_f32();
+                g.anim.idle(&self.model, time);
+                let fresh = self
+                    .track
+                    .as_ref()
+                    .and_then(|s| s.lock().unwrap().clone())
+                    .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+                    .map(|(_, f)| f);
+                if fresh.is_some() != self.connected {
+                    self.connected = fresh.is_some();
+                    println!("{}", if self.connected { "tracking conectado" } else { "tracking perdido, animacion de prueba" });
+                }
+                match fresh {
+                    Some(f) => g.anim.apply_tracking(&self.model, &f),
+                    None => g.anim.demo_face(&self.model, time),
+                }
                 g.anim.apply(&self.model, &g.renderer, &g.queue);
                 let frame = match g.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -117,7 +135,7 @@ impl ApplicationHandler for App {
 }
 
 /// Dibuja un frame fuera de pantalla y lo guarda como PNG (verificacion visual y futuras pruebas de imagen).
-fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, out: &str) {
+fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, packet: Option<String>, out: &str) {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let (w, h) = (768u32, 1024u32);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -128,7 +146,16 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, out:
     println!("  total subida: {:?}", t.elapsed());
 
     let mut anim = anim::Animator::new(model);
-    anim.demo(model, time);
+    anim.idle(model, time);
+    match packet {
+        Some(p) => {
+            let f = tracking::parse(&p);
+            for _ in 0..20 {
+                anim.apply_tracking(model, &f); // converge el suavizado
+            }
+        }
+        None => anim.demo_face(model, time),
+    }
     let t1 = Instant::now();
     anim.apply(model, &renderer, &queue);
     println!("  aplicar pose y expresiones: {:?}", t1.elapsed());
@@ -199,7 +226,22 @@ fn main() {
 
     if let Some(out) = arg("--shot") {
         let t = arg("--t").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        return shot(&adapter, &model, yaw, t, &out);
+        return shot(&adapter, &model, yaw, t, arg("--packet"), &out);
+    }
+    let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(49983);
+    let track = match tracking::spawn(port) {
+        Ok(s) => {
+            println!("escuchando tracking (iFacialMocap) en UDP {port}; IP del PC para el iPhone: {}", tracking::local_ip().unwrap_or("?".into()));
+            Some(s)
+        }
+        Err(e) => {
+            println!("no se pudo abrir el puerto {port}: {e}");
+            None
+        }
+    };
+    if args.iter().any(|a| a == "--fake-ifm") {
+        tracking::fake_sender(port);
+        println!("emisor de prueba activo");
     }
     let now = Instant::now();
     let mut app = App {
@@ -208,6 +250,8 @@ fn main() {
         model,
         yaw,
         start: now,
+        track,
+        connected: false,
         frame_time: Duration::from_secs_f64(1.0 / fps),
         gfx: None,
         next_frame: now,
