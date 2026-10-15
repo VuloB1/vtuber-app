@@ -1,4 +1,5 @@
 // Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta]
+mod anim;
 mod gpu;
 mod model;
 mod vrm;
@@ -20,6 +21,7 @@ struct Gfx {
     config: wgpu::SurfaceConfiguration,
     depth: wgpu::TextureView,
     renderer: gpu::Renderer,
+    anim: anim::Animator,
 }
 
 struct App {
@@ -27,6 +29,7 @@ struct App {
     adapter: wgpu::Adapter,
     model: model::Model,
     yaw: f32,
+    start: Instant,
     frame_time: Duration,
     gfx: Option<Gfx>,
     next_frame: Instant,
@@ -50,7 +53,8 @@ impl ApplicationHandler for App {
         renderer.yaw = self.yaw;
         let depth = gpu::depth_view(&device, config.width, config.height);
         println!("  total subida: {:?}", t.elapsed());
-        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer });
+        let anim = anim::Animator::new(&self.model);
+        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -70,6 +74,8 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let t0 = Instant::now();
+                g.anim.demo(&self.model, self.start.elapsed().as_secs_f32());
+                g.anim.apply(&self.model, &g.renderer, &g.queue);
                 let frame = match g.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     _ => {
@@ -111,7 +117,7 @@ impl ApplicationHandler for App {
 }
 
 /// Dibuja un frame fuera de pantalla y lo guarda como PNG (verificacion visual y futuras pruebas de imagen).
-fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, out: &str) {
+fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, out: &str) {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let (w, h) = (768u32, 1024u32);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -121,6 +127,11 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, out: &str) {
     renderer.yaw = yaw;
     println!("  total subida: {:?}", t.elapsed());
 
+    let mut anim = anim::Animator::new(model);
+    anim.demo(model, time);
+    let t1 = Instant::now();
+    anim.apply(model, &renderer, &queue);
+    println!("  aplicar pose y expresiones: {:?}", t1.elapsed());
     let color = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -187,7 +198,8 @@ fn main() {
     let yaw = model.front_yaw + arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
 
     if let Some(out) = arg("--shot") {
-        return shot(&adapter, &model, yaw, &out);
+        let t = arg("--t").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        return shot(&adapter, &model, yaw, t, &out);
     }
     let now = Instant::now();
     let mut app = App {
@@ -195,6 +207,7 @@ fn main() {
         adapter,
         model,
         yaw,
+        start: now,
         frame_time: Duration::from_secs_f64(1.0 / fps),
         gfx: None,
         next_frame: now,

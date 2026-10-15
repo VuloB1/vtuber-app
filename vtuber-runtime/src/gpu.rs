@@ -8,6 +8,7 @@ struct Globals { view_proj: mat4x4<f32>, light: vec4<f32> };
 struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32> }; // params: cutoff, modo, tiene_textura
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
+@group(0) @binding(2) var<storage, read> morph: array<vec4<f32>>; // delta de posicion por vertice global
 @group(1) @binding(0) var<uniform> m: Mat;
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
@@ -15,13 +16,14 @@ struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32> }; // params: 
 struct VIn {
     @location(0) pos: vec3<f32>, @location(1) nor: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) j: vec4<u32>, @location(4) w: vec4<f32>,
+    @builtin(vertex_index) vi: u32,
 };
 struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @location(1) uv: vec2<f32> };
 
 @vertex fn vs(v: VIn) -> VOut {
     let skin = joints[v.j.x] * v.w.x + joints[v.j.y] * v.w.y + joints[v.j.z] * v.w.z + joints[v.j.w] * v.w.w;
     var o: VOut;
-    o.clip = g.view_proj * (skin * vec4<f32>(v.pos, 1.0));
+    o.clip = g.view_proj * (skin * vec4<f32>(v.pos + morph[v.vi].xyz, 1.0));
     o.nor = (skin * vec4<f32>(v.nor, 0.0)).xyz;
     o.uv = v.uv;
     return o;
@@ -46,6 +48,8 @@ pub struct Renderer {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     globals: wgpu::Buffer,
+    jbuf: wgpu::Buffer,
+    morph: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mat_bgs: Vec<wgpu::BindGroup>,
     // [opaco con cull, opaco sin cull, blend sin cull]
@@ -72,8 +76,15 @@ impl Renderer {
         let jbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(&m.joint_mats),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let morph = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (m.verts.len() as u64 * 16).max(16),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true, // arranca en ceros
+        });
+        morph.unmap();
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 80,
@@ -102,6 +113,7 @@ impl Renderer {
             entries: &[
                 bgl(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 bgl(1, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::VERTEX),
+                bgl(2, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::VERTEX),
             ],
         });
         let mat_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -118,6 +130,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: jbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: morph.as_entire_binding() },
             ],
         });
         let mat_bgs = m
@@ -210,7 +223,16 @@ impl Renderer {
         draws.sort_by_key(|d| d.3 == 2);
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, frame_bg, mat_bgs, pipes, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0 }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0 }
+    }
+
+    pub fn set_joints(&self, queue: &wgpu::Queue, mats: &[glam::Mat4]) {
+        queue.write_buffer(&self.jbuf, 0, bytemuck::cast_slice(mats));
+    }
+
+    /// Escribe los deltas de posicion de un rango de vertices globales.
+    pub fn set_morph(&self, queue: &wgpu::Queue, first_vertex: u32, deltas: &[[f32; 4]]) {
+        queue.write_buffer(&self.morph, first_vertex as u64 * 16, bytemuck::cast_slice(deltas));
     }
 
     pub fn render(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32) {

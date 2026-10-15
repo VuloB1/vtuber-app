@@ -12,10 +12,58 @@ pub struct Vertex {
     pub weights: [f32; 4],
 }
 
+/// Delta de un morph target guardado solo para los vertices que cambian.
+pub struct Sparse {
+    pub idx: Vec<u32>, // vertice local a la primitiva
+    pub d: Vec<[f32; 3]>,
+}
+
 pub struct Prim {
     pub first_index: u32,
     pub index_count: u32,
     pub material: usize,
+    pub mesh: usize,
+    pub base: u32, // primer vertice global
+    pub vcount: u32,
+    pub targets: Vec<Sparse>,
+}
+
+pub struct Expression {
+    pub name: String,
+    pub preset: String,
+    pub binds: Vec<(usize, usize, f32)>, // (malla, target, peso 0..1)
+}
+
+pub struct RigNode {
+    pub parent: Option<usize>,
+    pub t: glam::Vec3,
+    pub r: glam::Quat,
+    pub s: glam::Vec3,
+}
+
+pub struct Rig {
+    pub nodes: Vec<RigNode>,
+    order: Vec<usize>, // padres antes que hijos
+    skins: Vec<(Vec<usize>, Vec<glam::Mat4>)>,
+    rigid: Vec<usize>,
+    pub human: std::collections::HashMap<String, usize>,
+}
+
+impl Rig {
+    /// `pose` es una rotacion extra por nodo, aplicada tras la rotacion de reposo.
+    pub fn joint_mats(&self, pose: &[glam::Quat], out: &mut Vec<glam::Mat4>) {
+        let mut world = vec![glam::Mat4::IDENTITY; self.nodes.len()];
+        for &i in &self.order {
+            let n = &self.nodes[i];
+            let local = glam::Mat4::from_scale_rotation_translation(n.s, n.r * pose[i], n.t);
+            world[i] = n.parent.map_or(local, |p| world[p] * local);
+        }
+        out.clear();
+        for (joints, ibms) in &self.skins {
+            out.extend(joints.iter().zip(ibms).map(|(&j, ibm)| world[j] * *ibm));
+        }
+        out.extend(self.rigid.iter().map(|&n| world[n]));
+    }
 }
 
 pub struct Material {
@@ -40,6 +88,9 @@ pub struct Model {
     pub prims: Vec<Prim>,
     pub mats: Vec<Material>,
     pub images: Vec<Image>,
+    pub rig: Rig,
+    pub exprs: Vec<Expression>,
+    pub mesh_prims: Vec<Vec<usize>>,
     pub joint_mats: Vec<glam::Mat4>,
     pub bounds: (glam::Vec3, glam::Vec3),
     /// Giro para que el frente mire a la camara: VRM 0.x mira a -Z, VRM 1.0 a +Z.
@@ -127,46 +178,96 @@ pub fn load(path: &str) -> Model {
         })
         .collect();
 
-    // matrices mundiales del reposo
+    // esqueleto
     let t = Instant::now();
     let nodes: Vec<_> = g.document.nodes().collect();
-    let mut world = vec![glam::Mat4::IDENTITY; nodes.len()];
-    let mut stack: Vec<(usize, glam::Mat4)> = g
+    let mut parent = vec![None; nodes.len()];
+    for n in &nodes {
+        for c in n.children() {
+            parent[c.index()] = Some(n.index());
+        }
+    }
+    let rig_nodes: Vec<RigNode> = nodes
+        .iter()
+        .map(|n| {
+            let (t, r, s) = n.transform().decomposed();
+            RigNode { parent: parent[n.index()], t: t.into(), r: glam::Quat::from_array(r), s: s.into() }
+        })
+        .collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut stack: Vec<usize> = g
         .document
         .default_scene()
         .or_else(|| g.document.scenes().next())
         .expect("sin escena")
         .nodes()
-        .map(|n| (n.index(), glam::Mat4::IDENTITY))
+        .map(|n| n.index())
         .collect();
-    while let Some((i, parent)) = stack.pop() {
-        world[i] = parent * glam::Mat4::from_cols_array_2d(&nodes[i].transform().matrix());
-        stack.extend(nodes[i].children().map(|c| (c.index(), world[i])));
+    while let Some(i) = stack.pop() {
+        order.push(i);
+        stack.extend(nodes[i].children().map(|c| c.index()));
+    }
+    let skins: Vec<(Vec<usize>, Vec<glam::Mat4>)> = g
+        .document
+        .skins()
+        .map(|skin| {
+            let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+            let ibms: Vec<glam::Mat4> = skin
+                .reader(|_| Some(blob))
+                .read_inverse_bind_matrices()
+                .map(|it| it.map(|m| glam::Mat4::from_cols_array_2d(&m)).collect())
+                .unwrap_or_else(|| vec![glam::Mat4::IDENTITY; joints.len()]);
+            (joints, ibms)
+        })
+        .collect();
+    let mut skin_base = Vec::new();
+    let mut total = 0u32;
+    for (j, _) in &skins {
+        skin_base.push(total);
+        total += j.len() as u32;
     }
 
-    // un unico arreglo de matrices de articulacion: skins primero, luego un slot por nodo sin skin
-    let mut joint_mats = Vec::new();
-    let mut skin_base = Vec::new();
-    for skin in g.document.skins() {
-        skin_base.push(joint_mats.len() as u32);
-        let ibms: Vec<glam::Mat4> = skin
-            .reader(|_| Some(blob))
-            .read_inverse_bind_matrices()
-            .map(|it| it.map(|m| glam::Mat4::from_cols_array_2d(&m)).collect())
-            .unwrap_or_default();
-        for (k, j) in skin.joints().enumerate() {
-            joint_mats.push(world[j.index()] * ibms.get(k).copied().unwrap_or(glam::Mat4::IDENTITY));
+    // humanoide y expresiones (VRM 0.x)
+    let vrm = &ext["extensions"]["VRM"];
+    let mut human = std::collections::HashMap::new();
+    if let Some(bones) = vrm["humanoid"]["humanBones"].as_array() {
+        for b in bones {
+            if let (Some(name), Some(node)) = (b["bone"].as_str(), b["node"].as_u64()) {
+                human.insert(name.to_string(), node as usize);
+            }
         }
     }
+    let exprs: Vec<Expression> = vrm["blendShapeMaster"]["blendShapeGroups"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|e| Expression {
+                    name: e["name"].as_str().unwrap_or("").to_string(),
+                    preset: e["presetName"].as_str().unwrap_or("").to_string(),
+                    binds: e["binds"]
+                        .as_array()
+                        .map(|b| {
+                            b.iter()
+                                .filter_map(|b| Some((b["mesh"].as_u64()? as usize, b["index"].as_u64()? as usize, b["weight"].as_f64()? as f32 / 100.0)))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let (mut verts, mut indices, mut prims) = (Vec::new(), Vec::<u32>::new(), Vec::new());
+    let mut rigid = Vec::new();
+    let mut mesh_prims = vec![Vec::new(); g.document.meshes().len()];
+    let mut handles = Vec::new();
     for node in &nodes {
         let Some(mesh) = node.mesh() else { continue };
-        let (base_joint, rigid) = match node.skin() {
+        let (base_joint, is_rigid) = match node.skin() {
             Some(s) => (skin_base[s.index()], false),
             None => {
-                joint_mats.push(world[node.index()]);
-                (joint_mats.len() as u32 - 1, true)
+                rigid.push(node.index());
+                (total + rigid.len() as u32 - 1, true)
             }
         };
         for p in mesh.primitives() {
@@ -180,7 +281,7 @@ pub fn load(path: &str) -> Model {
             let we: Vec<[f32; 4]> = r.read_weights(0).map(|i| i.into_f32().collect()).unwrap_or_default();
             let base = verts.len() as u32;
             for k in 0..n {
-                let (joints, weights) = if rigid || jo.is_empty() {
+                let (joints, weights) = if is_rigid || jo.is_empty() {
                     ([base_joint, 0, 0, 0], [1.0, 0.0, 0.0, 0.0])
                 } else {
                     (jo[k].map(|j| j as u32 + base_joint), we[k])
@@ -192,13 +293,45 @@ pub fn load(path: &str) -> Model {
                 Some(i) => indices.extend(i.into_u32().map(|i| i + base)),
                 None => indices.extend(base..base + n as u32),
             }
+            mesh_prims[mesh.index()].push(prims.len());
             prims.push(Prim {
                 first_index,
                 index_count: indices.len() as u32 - first_index,
                 material: p.material().index().unwrap_or(0),
+                mesh: mesh.index(),
+                base,
+                vcount: n as u32,
+                targets: Vec::new(),
             });
+            handles.push(p);
         }
     }
+    let rig = Rig { nodes: rig_nodes, order, skins, rigid, human };
+    println!("  ensamblar mallas y esqueleto ({} verts, {} prims): {:?}", verts.len(), prims.len(), t.elapsed());
+
+    // morph targets: solo los vertices con delta no nulo, en paralelo por primitiva
+    let t = Instant::now();
+    prims.par_iter_mut().zip(handles.par_iter()).for_each(|(prim, h)| {
+        let r = h.reader(|_| Some(blob));
+        prim.targets = r
+            .read_morph_targets()
+            .map(|(pos, _, _)| {
+                let mut sp = Sparse { idx: Vec::new(), d: Vec::new() };
+                for (i, d) in pos.into_iter().flatten().enumerate() {
+                    if d.iter().any(|c| c.abs() > 1e-6) {
+                        sp.idx.push(i as u32);
+                        sp.d.push(d);
+                    }
+                }
+                sp
+            })
+            .collect();
+    });
+    let (nt, nd): (usize, usize) = prims.iter().fold((0, 0), |a, p| (a.0 + p.targets.len(), a.1 + p.targets.iter().map(|t| t.idx.len()).sum::<usize>()));
+    println!("  morph targets dispersos ({} targets, {} MB): {:?}", nt, nd * 16 / 1_000_000, t.elapsed());
+
+    let mut joint_mats = Vec::new();
+    rig.joint_mats(&vec![glam::Quat::IDENTITY; rig.nodes.len()], &mut joint_mats);
 
     // caja envolvente con skinning CPU del reposo
     let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
@@ -210,7 +343,6 @@ pub fn load(path: &str) -> Model {
         lo = lo.min(p);
         hi = hi.max(p);
     }
-    println!("  ensamblar mallas y esqueleto ({} verts, {} prims): {:?}", verts.len(), prims.len(), t.elapsed());
-    let front_yaw = if ext["extensions"]["VRM"].is_object() { std::f32::consts::PI } else { 0.0 };
-    Model { verts, indices, prims, mats, images, joint_mats, bounds: (lo, hi), front_yaw }
+    let front_yaw = if vrm.is_object() { std::f32::consts::PI } else { 0.0 };
+    Model { verts, indices, prims, mats, images, rig, exprs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
 }
