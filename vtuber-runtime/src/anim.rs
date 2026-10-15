@@ -136,7 +136,7 @@ impl Animator {
         }
         // shortcut: signos y ejes de la cabeza sin probar con un iPhone real; invertir yaw/roll aqui si va al reves.
         if let Some([pitch, yaw, roll, ..]) = f.head {
-            let q = Quat::from_euler(EulerRot::YXZ, (-yaw).to_radians(), pitch.to_radians(), (-roll).to_radians());
+            let q = Quat::from_euler(EulerRot::YXZ, (-yaw).to_radians(), (-pitch).to_radians(), roll.to_radians());
             self.set_bone(m, "neck", Quat::IDENTITY.slerp(q, 0.4), SMOOTH);
             self.set_bone(m, "head", Quat::IDENTITY.slerp(q, 0.6), SMOOTH);
         }

@@ -54,16 +54,33 @@ pub fn arkit_to_vrm(k: &str) -> String {
 }
 
 /// Escucha en segundo plano y deja siempre el ultimo frame recibido.
-pub fn spawn(port: u16) -> std::io::Result<Shared> {
+pub fn spawn(port: u16, phone: Option<String>) -> std::io::Result<Shared> {
     let sock = UdpSocket::bind(("0.0.0.0", port))?;
     let shared: Shared = Arc::default();
     let out = shared.clone();
+    // Modo "el PC inicia": envia el saludo al iPhone hasta que lleguen datos. Cadena tomada de memoria, sin verificar.
+    if let Some(ip) = phone {
+        let tx = sock.try_clone()?;
+        let seen = shared.clone();
+        std::thread::spawn(move || loop {
+            if seen.lock().unwrap().as_ref().is_none_or(|(t, _)| t.elapsed() > Duration::from_secs(2)) {
+                let _ = tx.send_to(b"iFacialMocap_sahuasouryya9218sauhuiayeta91555dy3719", (ip.as_str(), 49983));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
+        let mut first = true;
         loop {
-            if let Ok(n) = sock.recv(&mut buf) {
-                if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                    *out.lock().unwrap() = Some((Instant::now(), parse(s)));
+            if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if first {
+                    first = false;
+                    println!("primer paquete UDP desde {from}: {n} bytes: {:?}", String::from_utf8_lossy(&buf[..n.min(120)]));
+                }
+                match std::str::from_utf8(&buf[..n]) {
+                    Ok(s) => *out.lock().unwrap() = Some((Instant::now(), parse(s))),
+                    Err(_) => println!("paquete no es texto UTF-8 ({n} bytes) desde {from}"),
                 }
             }
         }

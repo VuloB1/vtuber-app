@@ -229,7 +229,7 @@ fn main() {
         return shot(&adapter, &model, yaw, t, arg("--packet"), &out);
     }
     let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(49983);
-    let track = match tracking::spawn(port) {
+    let track = match tracking::spawn(port, arg("--phone")) {
         Ok(s) => {
             println!("escuchando tracking (iFacialMocap) en UDP {port}; IP del PC para el iPhone: {}", tracking::local_ip().unwrap_or("?".into()));
             Some(s)

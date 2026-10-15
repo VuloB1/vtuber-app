@@ -2,3 +2,6 @@ target/
 *.vrm
 *.glb
 cache/
+tracker/.venv/
+tracker/*.task
+__pycache__/
