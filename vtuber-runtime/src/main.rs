@@ -1,5 +1,6 @@
 // Paso 0: elegir GPU, abrir ventana, limitar FPS y medir tiempos.
 // Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N]
+mod vrm;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::{
@@ -111,6 +112,9 @@ impl ApplicationHandler for App {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    if let Some(p) = arg("--bench-load") {
+        return vrm::bench(&p);
+    }
     let fps: f64 = arg("--fps").and_then(|v| v.parse().ok()).unwrap_or(60.0);
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
