@@ -1,0 +1,4 @@
+target/
+*.vrm
+*.glb
+cache/
