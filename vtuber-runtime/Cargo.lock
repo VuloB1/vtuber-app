@@ -567,6 +567,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.34.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc148d4ddd3930c52f9e5ae79b89805c6f07e9ff417e7b083e0348cea60a5aba"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "glow"
 version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2020,10 +2029,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vtuber-runtime"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "glam",
  "gltf",
  "image",
  "pollster",
  "rayon",
+ "serde_json",
  "wgpu",
  "winit",
 ]

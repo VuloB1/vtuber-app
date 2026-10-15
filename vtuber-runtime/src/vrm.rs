@@ -26,7 +26,7 @@ pub fn bench(path: &str) {
     println!("decodificar {} texturas en paralelo ({} Mpx): {:?}", imgs.len(), px / 1_000_000, t.elapsed());
 
     let t = Instant::now();
-    let (mut verts, mut targets, mut floats) = (0usize, 0usize, 0usize);
+    let (mut verts, mut targets, mut floats, mut nonzero, mut total) = (0usize, 0usize, 0usize, 0usize, 0usize);
     for mesh in g.document.meshes() {
         for p in mesh.primitives() {
             let r = p.reader(|_| Some(blob));
@@ -36,6 +36,8 @@ pub fn bench(path: &str) {
                 let pos: Vec<[f32; 3]> = pos.map_or(vec![], |i| i.collect());
                 let nor: Vec<[f32; 3]> = nor.map_or(vec![], |i| i.collect());
                 floats += (pos.len() + nor.len()) * 3;
+                total += pos.len();
+                nonzero += pos.iter().filter(|d| d.iter().any(|c| c.abs() > 1e-6)).count();
             }
         }
     }
@@ -43,4 +45,5 @@ pub fn bench(path: &str) {
         "leer mallas: {} vertices, {} morph targets, {} MB de deltas: {:?}",
         verts, targets, floats * 4 / 1_000_000, t.elapsed()
     );
+    println!("deltas de posicion no nulos: {:.2}% ({} de {})", nonzero as f64 * 100.0 / total as f64, nonzero, total);
 }

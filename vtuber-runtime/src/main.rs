@@ -1,12 +1,14 @@
-// Paso 0: elegir GPU, abrir ventana, limitar FPS y medir tiempos.
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta]
+mod gpu;
+mod model;
 mod vrm;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::{
     application::ApplicationHandler,
-    event::WindowEvent,
+    event::{ElementState, KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
 };
 
@@ -16,15 +18,18 @@ struct Gfx {
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    depth: wgpu::TextureView,
+    renderer: gpu::Renderer,
 }
 
 struct App {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
+    model: model::Model,
+    yaw: f32,
     frame_time: Duration,
     gfx: Option<Gfx>,
     next_frame: Instant,
-    start: Instant,
     stat_start: Instant,
     frames: u32,
     busy: Duration,
@@ -32,24 +37,36 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime paso 0")).unwrap());
+        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime").with_inner_size(winit::dpi::LogicalSize::new(720, 960))).unwrap());
         let surface = self.instance.create_surface(window.clone()).unwrap();
         let (device, queue) = pollster::block_on(self.adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let size = window.inner_size();
         let mut config = surface.get_default_config(&self.adapter, size.width.max(1), size.height.max(1)).unwrap();
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &config);
-        self.gfx = Some(Gfx { window, surface, device, queue, config });
+        println!("subida a GPU:");
+        let t = Instant::now();
+        let mut renderer = gpu::Renderer::new(&device, &queue, config.format, &self.model);
+        renderer.yaw = self.yaw;
+        let depth = gpu::depth_view(&device, config.width, config.height);
+        println!("  total subida: {:?}", t.elapsed());
+        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
         let Some(g) = self.gfx.as_mut() else { return };
         match ev {
             WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(k), state: ElementState::Pressed, .. }, .. } => match k {
+                KeyCode::ArrowLeft => g.renderer.yaw -= 0.1,
+                KeyCode::ArrowRight => g.renderer.yaw += 0.1,
+                _ => {}
+            },
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
                 g.config.width = s.width;
                 g.config.height = s.height;
                 g.surface.configure(&g.device, &g.config);
+                g.depth = gpu::depth_view(&g.device, s.width, s.height);
             }
             WindowEvent::RedrawRequested => {
                 let t0 = Instant::now();
@@ -62,19 +79,7 @@ impl ApplicationHandler for App {
                 };
                 let view = frame.texture.create_view(&Default::default());
                 let mut enc = g.device.create_command_encoder(&Default::default());
-                let c = (self.start.elapsed().as_secs_f64() * 0.5).sin() * 0.5 + 0.5;
-                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.2 + 0.3 * c, b: 0.4, a: 1.0 }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
+                g.renderer.render(&g.queue, &mut enc, &view, &g.depth, g.config.width as f32 / g.config.height as f32);
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
@@ -82,11 +87,7 @@ impl ApplicationHandler for App {
                 self.frames += 1;
                 if self.stat_start.elapsed() >= Duration::from_secs(2) {
                     let s = self.stat_start.elapsed().as_secs_f64();
-                    println!(
-                        "{:.1} fps | {:.2} ms/frame en CPU+present",
-                        self.frames as f64 / s,
-                        self.busy.as_secs_f64() * 1000.0 / self.frames as f64
-                    );
+                    println!("{:.1} fps | {:.2} ms/frame en CPU+present", self.frames as f64 / s, self.busy.as_secs_f64() * 1000.0 / self.frames as f64);
                     self.stat_start = Instant::now();
                     self.frames = 0;
                     self.busy = Duration::ZERO;
@@ -107,6 +108,51 @@ impl ApplicationHandler for App {
         }
         el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
+}
+
+/// Dibuja un frame fuera de pantalla y lo guarda como PNG (verificacion visual y futuras pruebas de imagen).
+fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, out: &str) {
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let (w, h) = (768u32, 1024u32);
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    println!("subida a GPU:");
+    let t = Instant::now();
+    let mut renderer = gpu::Renderer::new(&device, &queue, format, model);
+    renderer.yaw = yaw;
+    println!("  total subida: {:?}", t.elapsed());
+
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let depth = gpu::depth_view(&device, w, h);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (w * h * 4) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let t = Instant::now();
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.render(&queue, &mut enc, &color.create_view(&Default::default()), &depth, w as f32 / h as f32);
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &color, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    println!("  primer frame (incluye compilar en el driver): {:?}", t.elapsed());
+    let data = buf.slice(..).get_mapped_range().unwrap();
+    image::save_buffer(out, &data, w, h, image::ColorType::Rgba8).unwrap();
+    println!("guardado {out}");
 }
 
 fn main() {
@@ -133,14 +179,25 @@ fn main() {
         .expect("no hay GPU que coincida con --gpu");
     println!("Usando: {}", adapter.get_info().name);
 
+    let path = arg("--vrm").expect("falta --vrm <ruta>");
+    println!("cargar VRM:");
+    let t = Instant::now();
+    let model = model::load(&path);
+    println!("  total carga CPU: {:?}", t.elapsed());
+    let yaw = model.front_yaw + arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
+
+    if let Some(out) = arg("--shot") {
+        return shot(&adapter, &model, yaw, &out);
+    }
     let now = Instant::now();
     let mut app = App {
         instance,
         adapter,
+        model,
+        yaw,
         frame_time: Duration::from_secs_f64(1.0 / fps),
         gfx: None,
         next_frame: now,
-        start: now,
         stat_start: now,
         frames: 0,
         busy: Duration::ZERO,
