@@ -4,30 +4,43 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 const SHADER: &str = r#"
-struct Globals { view_proj: mat4x4<f32>, light: vec4<f32> };
-struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32> }; // params: cutoff, modo, tiene_textura
+struct Globals { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
+// params: cutoff, modo alfa, tiene_textura, tiene_textura_sombra; toon: shift, toony, ancho contorno, modo contorno; rim: rgb, potencia; misc: rim_lift
+struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f32>, ocol: vec4<f32>, emi: vec4<f32>, rim: vec4<f32>, misc: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(2) var<storage, read> morph: array<vec4<f32>>; // delta de posicion por vertice global
 @group(1) @binding(0) var<uniform> m: Mat;
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
+@group(1) @binding(3) var shade_tex: texture_2d<f32>;
 
 struct VIn {
     @location(0) pos: vec3<f32>, @location(1) nor: vec3<f32>, @location(2) uv: vec2<f32>,
     @location(3) j: vec4<u32>, @location(4) w: vec4<f32>,
     @builtin(vertex_index) vi: u32,
 };
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @location(1) uv: vec2<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) wpos: vec3<f32> };
 
-@vertex fn vs(v: VIn) -> VOut {
+fn skinned(v: VIn, outline: bool) -> VOut {
     let skin = joints[v.j.x] * v.w.x + joints[v.j.y] * v.w.y + joints[v.j.z] * v.w.z + joints[v.j.w] * v.w.w;
+    let n = normalize((skin * vec4<f32>(v.nor, 0.0)).xyz);
+    var wp = (skin * vec4<f32>(v.pos + morph[v.vi].xyz, 1.0)).xyz;
+    if (outline) {
+        // shortcut: modo pantalla aproximado (ancho proporcional a la distancia), sin normales suavizadas en aristas duras.
+        var k = m.toon.z * 0.01;
+        if (m.toon.w > 1.5) { k = k * distance(wp, g.eye.xyz) * 0.3; }
+        wp = wp + n * k;
+    }
     var o: VOut;
-    o.clip = g.view_proj * (skin * vec4<f32>(v.pos + morph[v.vi].xyz, 1.0));
-    o.nor = (skin * vec4<f32>(v.nor, 0.0)).xyz;
+    o.clip = g.view_proj * vec4<f32>(wp, 1.0);
+    o.nor = n;
     o.uv = v.uv;
+    o.wpos = wp;
     return o;
 }
+@vertex fn vs(v: VIn) -> VOut { return skinned(v, false); }
+@vertex fn vs_outline(v: VIn) -> VOut { return skinned(v, true); }
 
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var t = vec4<f32>(1.0);
@@ -36,9 +49,24 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @
     if (m.params.y > 0.5 && m.params.y < 1.5 && a < m.params.x) { discard; }
     var n = normalize(i.nor);
     if (!front) { n = -n; }
-    let lit = smoothstep(0.35, 0.55, dot(n, g.light.xyz) * 0.5 + 0.5);
-    let rgb = mix(m.shade.rgb, m.base.rgb, lit) * t.rgb;
+    // shortcut: terminador estilo MToon 1.0 (linearstep(-w, w, dot + shift)) aplicado a los parametros 0.x; el signo de shift y el ancho no estan contrastados con UniVRM.
+    let w = max(1.0 - m.toon.y, 0.001);
+    let lit = smoothstep(-w, w, dot(n, g.light.xyz) + m.toon.x);
+    var shade = m.shade.rgb * t.rgb;
+    if (m.params.w > 0.5) { shade = m.shade.rgb * textureSample(shade_tex, samp, i.uv).rgb; }
+    var rgb = mix(shade, m.base.rgb * t.rgb, lit);
+    let v = normalize(g.eye.xyz - i.wpos);
+    rgb = rgb + pow(clamp(1.0 - dot(n, v) + m.misc.x, 0.0, 1.0), m.rim.w) * m.rim.rgb + m.emi.rgb;
     return vec4<f32>(rgb, select(1.0, a, m.params.y > 1.5));
+}
+
+@fragment fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
+    if (m.params.y > 0.5 && m.params.y < 1.5) {
+        var t = vec4<f32>(1.0);
+        if (m.params.z > 0.5) { t = textureSample(tex, samp, i.uv); }
+        if (m.base.a * t.a < m.params.x) { discard; }
+    }
+    return vec4<f32>(m.ocol.rgb, 1.0);
 }
 "#;
 
@@ -54,6 +82,8 @@ pub struct Renderer {
     mat_bgs: Vec<wgpu::BindGroup>,
     // [opaco con cull, opaco sin cull, blend sin cull]
     pipes: [wgpu::RenderPipeline; 3],
+    outline_pipe: wgpu::RenderPipeline,
+    outlines: Vec<(u32, u32, usize)>, // first_index, count, material
     draws: Vec<(u32, u32, usize, usize)>, // first_index, count, material, pipeline
     center: glam::Vec3,
     height: f32,
@@ -87,7 +117,7 @@ impl Renderer {
         morph.unmap();
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -119,9 +149,10 @@ impl Renderer {
         let mat_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
-                bgl(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::FRAGMENT),
+                bgl(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 bgl(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
                 bgl(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), wgpu::ShaderStages::FRAGMENT),
+                bgl(3, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -137,17 +168,23 @@ impl Renderer {
             .mats
             .iter()
             .map(|mat| {
-                let u: [f32; 12] = [
-                    mat.base[0], mat.base[1], mat.base[2], mat.base[3],
-                    mat.shade[0], mat.shade[1], mat.shade[2], 1.0,
-                    mat.cutoff, mat.alpha_mode as f32, mat.image.is_some() as u32 as f32, 0.0,
-                ];
+                let [b, s, o, e, rm] = [mat.base, [mat.shade[0], mat.shade[1], mat.shade[2], 1.0], [mat.outline_color[0], mat.outline_color[1], mat.outline_color[2], 1.0], [mat.emission[0], mat.emission[1], mat.emission[2], 0.0], [mat.rim[0], mat.rim[1], mat.rim[2], mat.rim_power]];
+                let mut u = [0f32; 32];
+                for (k, v) in [
+                    b, s,
+                    [mat.cutoff, mat.alpha_mode as f32, mat.image.is_some() as u32 as f32, mat.shade_image.is_some() as u32 as f32],
+                    [mat.shift, mat.toony, mat.outline_width, mat.outline_mode as f32],
+                    o, e, rm, [mat.rim_lift, 0.0, 0.0, 0.0],
+                ].iter().enumerate() {
+                    u[k * 4..k * 4 + 4].copy_from_slice(v);
+                }
                 let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: None,
                     contents: bytemuck::cast_slice(&u),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
                 let view = mat.image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
+                let shade_view = mat.shade_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &mat_layout,
@@ -155,6 +192,7 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shade_view) },
                     ],
                 })
             })
@@ -170,13 +208,13 @@ impl Renderer {
             immediate_size: 0,
         });
         let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32x4, 4 => Float32x4];
-        let pipe = |cull: Option<wgpu::Face>, blend: bool| {
+        let pipe = |cull: Option<wgpu::Face>, blend: bool, vs: &str, fs: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -186,7 +224,7 @@ impl Renderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs"),
+                    entry_point: Some(fs),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
@@ -207,7 +245,8 @@ impl Renderer {
                 cache: None,
             })
         };
-        let pipes = [pipe(Some(wgpu::Face::Back), false), pipe(None, false), pipe(None, true)];
+        let pipes = [pipe(Some(wgpu::Face::Back), false, "vs", "fs"), pipe(None, false, "vs", "fs"), pipe(None, true, "vs", "fs")];
+        let outline_pipe = pipe(Some(wgpu::Face::Front), false, "vs_outline", "fs_outline");
         println!("  shaders y pipelines: {:?}", t.elapsed());
 
         // opacos primero, luego blend (sin ordenar por profundidad)
@@ -221,9 +260,18 @@ impl Renderer {
             })
             .collect();
         draws.sort_by_key(|d| d.3 == 2);
+        let outlines = m
+            .prims
+            .iter()
+            .filter(|p| {
+                let mat = &m.mats[p.material];
+                mat.outline_mode != 0 && mat.outline_width > 0.0 && mat.alpha_mode != 2
+            })
+            .map(|p| (p.first_index, p.index_count, p.material))
+            .collect();
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0 }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0 }
     }
 
     pub fn set_joints(&self, queue: &wgpu::Queue, mats: &[glam::Mat4]) {
@@ -241,9 +289,10 @@ impl Renderer {
         let eye = self.center + glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(0.0, 0.0, dist);
         let vp = glam::camera::rh::proj::directx::perspective(fov, aspect, 0.05, 50.0) * glam::camera::rh::view::look_at_mat4(eye, self.center, glam::Vec3::Y);
         let light = (glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(-0.4, 0.6, 0.7)).normalize();
-        let mut u = [0f32; 20];
+        let mut u = [0f32; 24];
         u[..16].copy_from_slice(&vp.to_cols_array());
         u[16..19].copy_from_slice(&light.to_array());
+        u[20..23].copy_from_slice(&eye.to_array());
         queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&u));
 
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -264,6 +313,11 @@ impl Renderer {
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_vertex_buffer(0, self.vbuf.slice(..));
         pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.set_pipeline(&self.outline_pipe);
+        for &(first, count, mat) in &self.outlines {
+            pass.set_bind_group(1, &self.mat_bgs[mat], &[]);
+            pass.draw_indexed(first..first + count, 0, 0..1);
+        }
         let mut cur = usize::MAX;
         for &(first, count, mat, p) in &self.draws {
             if p != cur {

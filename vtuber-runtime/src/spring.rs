@@ -1,0 +1,138 @@
+// SpringBone de VRM 0.x (pelo, cola, ropa): verlet por hueso, al estilo de UniVRM.
+use crate::model::Rig;
+use glam::{Mat4, Quat, Vec3};
+
+#[derive(Clone)]
+struct Group {
+    stiffness: f32,
+    gravity: Vec3, // direccion * potencia
+    drag: f32,
+    hit: f32,
+    colliders: Vec<(usize, Vec3, f32)>, // nodo, desplazamiento, radio
+}
+
+#[derive(Clone)]
+struct Bone {
+    node: usize,
+    group: usize,
+    axis: Vec3, // posicion de la punta en el espacio local del hueso
+    len: f32,
+    cur: Vec3,
+    prev: Vec3,
+}
+
+#[derive(Clone)]
+pub struct Springs {
+    groups: Vec<Group>,
+    bones: Vec<Bone>, // padres antes que hijos
+    ready: bool,
+}
+
+/// Un paso de verlet: devuelve la nueva punta, a longitud `len` de la cabeza.
+fn step(head: Vec3, cur: Vec3, prev: Vec3, rest_dir: Vec3, len: f32, g: &Group, dt: f32) -> Vec3 {
+    let next = cur + (cur - prev) * (1.0 - g.drag) + rest_dir * g.stiffness * dt + g.gravity * dt;
+    head + (next - head).normalize_or(rest_dir) * len
+}
+
+impl Springs {
+    /// Lee `secondaryAnimation` (VRM 0.x). Sin esa seccion queda vacio y no hace nada.
+    pub fn new(rig: &Rig, vrm: &serde_json::Value) -> Self {
+        let sec = &vrm["secondaryAnimation"];
+        let v3 = |v: &serde_json::Value| Vec3::new(v["x"].as_f64().unwrap_or(0.0) as f32, v["y"].as_f64().unwrap_or(0.0) as f32, v["z"].as_f64().unwrap_or(0.0) as f32);
+        let cgroups: Vec<Vec<(usize, Vec3, f32)>> = sec["colliderGroups"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|g| {
+                        let node = g["node"].as_u64().unwrap_or(0) as usize;
+                        g["colliders"].as_array().map_or(vec![], |c| c.iter().map(|c| (node, v3(&c["offset"]), c["radius"].as_f64().unwrap_or(0.0) as f32)).collect())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (mut groups, mut bones) = (Vec::new(), Vec::new());
+        for g in sec["boneGroups"].as_array().into_iter().flatten() {
+            let colliders = g["colliderGroups"].as_array().into_iter().flatten().filter_map(|i| cgroups.get(i.as_u64()? as usize)).flatten().cloned().collect();
+            groups.push(Group {
+                stiffness: g["stiffiness"].as_f64().or(g["stiffness"].as_f64()).unwrap_or(1.0) as f32, // "stiffiness" es la ortografia real de VRM 0.x
+                gravity: v3(&g["gravityDir"]).normalize_or_zero() * g["gravityPower"].as_f64().unwrap_or(0.0) as f32,
+                drag: g["dragForce"].as_f64().unwrap_or(0.4) as f32,
+                hit: g["hitRadius"].as_f64().unwrap_or(0.0) as f32,
+                colliders,
+            });
+            let gi = groups.len() - 1;
+            let mut stack: Vec<usize> = g["bones"].as_array().into_iter().flatten().filter_map(|b| b.as_u64()).map(|b| b as usize).rev().collect();
+            while let Some(n) = stack.pop() {
+                if n >= rig.nodes.len() {
+                    continue;
+                }
+                let kids = &rig.nodes[n].children;
+                // sin hijos: punta virtual a 7 cm en la direccion del hueso (como UniVRM)
+                let axis = kids.first().map_or_else(|| rig.nodes[n].t.normalize_or(Vec3::NEG_Y) * 0.07, |&c| rig.nodes[c].t * rig.nodes[c].s);
+                bones.push(Bone { node: n, group: gi, axis, len: 0.0, cur: Vec3::ZERO, prev: Vec3::ZERO });
+                stack.extend(kids.iter().rev());
+            }
+        }
+        Self { groups, bones, ready: false }
+    }
+
+    /// Simula un frame y deja la rotacion resultante de cada hueso en `pose`.
+    // shortcut: ignora `center` y la escala de los nodos; los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
+    pub fn update(&mut self, rig: &Rig, pose: &mut [Quat], dt: f32) {
+        if self.bones.is_empty() {
+            return;
+        }
+        let dt = dt.clamp(0.0, 1.0 / 30.0);
+        let mut world = Vec::new();
+        rig.world(pose, &mut world);
+        for b in &mut self.bones {
+            let n = &rig.nodes[b.node];
+            let parent = n.parent.map_or(Mat4::IDENTITY, |p| world[p]);
+            let head_m = parent * Mat4::from_scale_rotation_translation(n.s, n.r * pose[b.node], n.t);
+            let head = head_m.w_axis.truncate();
+            let (_, prot, _) = parent.to_scale_rotation_translation();
+            let rest_rot = prot * n.r; // UniVRM usa la rotacion de reposo, no la animada
+            let rest_dir = (rest_rot * b.axis).normalize_or(Vec3::NEG_Y);
+            if !self.ready {
+                b.len = head_m.transform_vector3(b.axis).length();
+                b.cur = head + head_m.transform_vector3(b.axis);
+                b.prev = b.cur;
+            }
+            let g = &self.groups[b.group];
+            let mut next = step(head, b.cur, b.prev, rest_dir, b.len, g, dt);
+            for &(cn, off, r) in &g.colliders {
+                let c = world[cn].transform_point3(off);
+                let d = next - c;
+                if d.length() < r + g.hit {
+                    next = c + d.normalize_or(Vec3::Y) * (r + g.hit);
+                    next = head + (next - head).normalize_or(rest_dir) * b.len;
+                }
+            }
+            b.prev = b.cur;
+            b.cur = next;
+            let new_world = Quat::from_rotation_arc(rest_dir, (next - head).normalize_or(rest_dir)) * rest_rot;
+            pose[b.node] = n.r.inverse() * (prot.inverse() * new_world);
+            world[b.node] = parent * Mat4::from_scale_rotation_translation(n.s, n.r * pose[b.node], n.t);
+        }
+        self.ready = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_punta_cae_y_conserva_la_longitud() {
+        let g = Group { stiffness: 0.0, gravity: Vec3::NEG_Y * 5.0, drag: 0.2, hit: 0.0, colliders: vec![] };
+        let (head, len) = (Vec3::ZERO, 0.3);
+        let (mut cur, mut prev) = (Vec3::X * len, Vec3::X * len); // horizontal al inicio
+        for _ in 0..200 {
+            let next = step(head, cur, prev, Vec3::X, len, &g, 1.0 / 60.0);
+            assert!((next.length() - len).abs() < 1e-4);
+            prev = cur;
+            cur = next;
+        }
+        assert!(cur.y < -0.25, "deberia colgar hacia abajo: {cur}");
+    }
+}

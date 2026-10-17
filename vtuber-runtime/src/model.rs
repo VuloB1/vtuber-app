@@ -36,6 +36,7 @@ pub struct Expression {
 
 pub struct RigNode {
     pub parent: Option<usize>,
+    pub children: Vec<usize>,
     pub t: glam::Vec3,
     pub r: glam::Quat,
     pub s: glam::Vec3,
@@ -50,14 +51,20 @@ pub struct Rig {
 }
 
 impl Rig {
-    /// `pose` es una rotacion extra por nodo, aplicada tras la rotacion de reposo.
-    pub fn joint_mats(&self, pose: &[glam::Quat], out: &mut Vec<glam::Mat4>) {
-        let mut world = vec![glam::Mat4::IDENTITY; self.nodes.len()];
+    /// Matriz de mundo por nodo. `pose` es una rotacion extra por nodo, aplicada tras la rotacion de reposo.
+    pub fn world(&self, pose: &[glam::Quat], world: &mut Vec<glam::Mat4>) {
+        world.clear();
+        world.resize(self.nodes.len(), glam::Mat4::IDENTITY);
         for &i in &self.order {
             let n = &self.nodes[i];
             let local = glam::Mat4::from_scale_rotation_translation(n.s, n.r * pose[i], n.t);
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
+    }
+
+    pub fn joint_mats(&self, pose: &[glam::Quat], out: &mut Vec<glam::Mat4>) {
+        let mut world = Vec::new();
+        self.world(pose, &mut world);
         out.clear();
         for (joints, ibms) in &self.skins {
             out.extend(joints.iter().zip(ibms).map(|(&j, ibm)| world[j] * *ibm));
@@ -73,6 +80,17 @@ pub struct Material {
     pub alpha_mode: u32, // 0 opaco, 1 mask, 2 blend
     pub cutoff: f32,
     pub double_sided: bool,
+    // MToon (VRM 0.x)
+    pub shade_image: Option<usize>,
+    pub shift: f32,
+    pub toony: f32,
+    pub outline_width: f32, // cm; 0 = sin contorno
+    pub outline_mode: u32,  // 0 ninguno, 1 mundo, 2 pantalla
+    pub outline_color: [f32; 3],
+    pub emission: [f32; 3],
+    pub rim: [f32; 3],
+    pub rim_power: f32,
+    pub rim_lift: f32,
 }
 
 /// Imagen RGBA8 con su cadena de mipmaps (nivel 0 primero).
@@ -90,6 +108,7 @@ pub struct Model {
     pub images: Vec<Image>,
     pub rig: Rig,
     pub exprs: Vec<Expression>,
+    pub springs: crate::spring::Springs,
     pub mesh_prims: Vec<Vec<usize>>,
     pub joint_mats: Vec<glam::Mat4>,
     pub bounds: (glam::Vec3, glam::Vec3),
@@ -157,15 +176,29 @@ pub fn load(path: &str) -> Model {
         .map(|(i, m)| {
             let pbr = m.pbr_metallic_roughness();
             let base = pbr.base_color_factor();
-            let shade = vrm_mats
-                .and_then(|v| v.get(i))
-                .and_then(|v| v["vectorProperties"]["_ShadeColor"].as_array())
-                .filter(|a| a.len() >= 3)
-                .map(|a| [0, 1, 2].map(|k| a[k].as_f64().unwrap_or(0.5) as f32))
-                .unwrap_or([base[0] * 0.6, base[1] * 0.6, base[2] * 0.6]);
+            let prop = |kind: &str, k: &str| vrm_mats.and_then(|v| v.get(i)).map(|v| &v[kind][k]);
+            let fl = |k: &str, d: f32| prop("floatProperties", k).and_then(|x| x.as_f64()).map_or(d, |x| x as f32);
+            let vec3 = |k: &str, d: [f32; 3]| {
+                prop("vectorProperties", k)
+                    .and_then(|x| x.as_array())
+                    .filter(|a| a.len() >= 3)
+                    .map(|a| [0, 1, 2].map(|k| a[k].as_f64().unwrap_or(0.5) as f32))
+                    .unwrap_or(d)
+            };
+            let tex = |k: &str| prop("textureProperties", k).and_then(|x| x.as_u64()).and_then(|t| g.document.textures().nth(t as usize)).map(|t| t.source().index());
             Material {
                 base,
-                shade,
+                shade: vec3("_ShadeColor", [base[0] * 0.6, base[1] * 0.6, base[2] * 0.6]),
+                shade_image: tex("_ShadeTexture"),
+                shift: fl("_ShadeShift", 0.0),
+                toony: fl("_ShadeToony", 0.9),
+                outline_width: fl("_OutlineWidth", 0.0),
+                outline_mode: fl("_OutlineWidthMode", 0.0) as u32,
+                outline_color: vec3("_OutlineColor", [0.0; 3]),
+                emission: vec3("_EmissionColor", [0.0; 3]),
+                rim: vec3("_RimColor", [0.0; 3]),
+                rim_power: fl("_RimFresnelPower", 1.0),
+                rim_lift: fl("_RimLift", 0.0),
                 image: pbr.base_color_texture().map(|t| t.texture().source().index()),
                 alpha_mode: match m.alpha_mode() {
                     gltf::material::AlphaMode::Opaque => 0,
@@ -191,7 +224,7 @@ pub fn load(path: &str) -> Model {
         .iter()
         .map(|n| {
             let (t, r, s) = n.transform().decomposed();
-            RigNode { parent: parent[n.index()], t: t.into(), r: glam::Quat::from_array(r), s: s.into() }
+            RigNode { parent: parent[n.index()], children: n.children().map(|c| c.index()).collect(), t: t.into(), r: glam::Quat::from_array(r), s: s.into() }
         })
         .collect();
     let mut order = Vec::with_capacity(nodes.len());
@@ -344,5 +377,6 @@ pub fn load(path: &str) -> Model {
         hi = hi.max(p);
     }
     let front_yaw = if vrm.is_object() { std::f32::consts::PI } else { 0.0 };
-    Model { verts, indices, prims, mats, images, rig, exprs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
+    let springs = crate::spring::Springs::new(&rig, vrm);
+    Model { verts, indices, prims, mats, images, rig, exprs, springs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
 }

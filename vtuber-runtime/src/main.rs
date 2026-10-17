@@ -2,6 +2,7 @@
 mod anim;
 mod gpu;
 mod model;
+mod spring;
 mod tracking;
 mod vrm;
 use std::sync::Arc;
@@ -155,6 +156,12 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, pack
             }
         }
         None => anim.demo_face(model, time),
+    }
+    // deja que el pelo y la cola reaccionen a un par de segundos de balanceo de cabeza
+    for k in 0..120 {
+        anim.idle(model, time + k as f32 / 60.0);
+        anim.demo_face(model, time + k as f32 / 60.0);
+        anim.simulate(model, 1.0 / 60.0);
     }
     let t1 = Instant::now();
     anim.apply(model, &renderer, &queue);

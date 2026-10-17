@@ -13,6 +13,8 @@ pub struct Animator {
     mats: Vec<glam::Mat4>,
     by_name: HashMap<String, Vec<usize>>, // nombre o preset en minusculas -> expresiones
     perfect_sync: bool,
+    springs: crate::spring::Springs,
+    last_t: std::time::Instant,
 }
 
 impl Animator {
@@ -32,6 +34,8 @@ impl Animator {
             last: (0..m.mesh_prims.len()).map(|i| vec![0.0; ntargets(i)]).collect(),
             mats: Vec::new(),
             perfect_sync: by_name.contains_key("jawopen"),
+            springs: m.springs.clone(),
+            last_t: std::time::Instant::now(),
             by_name,
         }
     }
@@ -86,8 +90,16 @@ impl Animator {
             }
             *last = tw;
         }
+        let dt = self.last_t.elapsed().as_secs_f32();
+        self.last_t = std::time::Instant::now();
+        self.simulate(m, dt);
         m.rig.joint_mats(&self.pose, &mut self.mats);
         r.set_joints(queue, &self.mats);
+    }
+
+    /// Avanza SpringBone `dt` segundos (apply lo llama solo; publico para las capturas).
+    pub fn simulate(&mut self, m: &Model, dt: f32) {
+        self.springs.update(&m.rig, &mut self.pose, dt);
     }
 
     /// Pose base: brazos abajo y respiracion. Va siempre, haya tracking o no.
