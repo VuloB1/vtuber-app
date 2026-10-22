@@ -54,6 +54,9 @@ struct App {
     webcam_launched: bool,
     udp_port: u16,
     gpu_name: String,
+    avatar: String, // nombre del archivo, clave de los ajustes de material
+    orig_mats: Vec<ui::MatInfo>,
+    applied: std::collections::BTreeMap<usize, ui::MatOv>,
     fps_now: f32,
     gfx: Option<Gfx>,
     next_frame: Instant,
@@ -148,8 +151,9 @@ impl ApplicationHandler for App {
                 let mut enc = g.device.create_command_encoder(&Default::default());
                 g.renderer.render(&g.queue, &mut enc, &view, &g.depth, g.config.width as f32 / g.config.height as f32);
                 let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(g.ui_format), ..Default::default() });
-                let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()), gpu: self.gpu_name.clone(), note: self.webcam_note.clone() };
+                let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()), gpu: self.gpu_name.clone(), note: self.webcam_note.clone(), avatar: self.avatar.clone(), mats: std::mem::take(&mut self.orig_mats) };
                 g.ui.draw(&g.window, &g.device, &g.queue, &mut enc, &ui_view, [g.config.width, g.config.height], &mut self.settings, &status);
+                self.orig_mats = status.mats;
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
@@ -205,6 +209,17 @@ impl App {
                 self.settings.save();
                 self.saved = self.settings.clone();
             }
+        }
+        // ajustes de material editados en el panel: se aplican al modelo y se reescribe su uniforme
+        let want = self.settings.overrides.get(&self.avatar).cloned().unwrap_or_default();
+        if want != self.applied {
+            let touched: Vec<usize> = want.keys().chain(self.applied.keys()).copied().collect();
+            for i in touched {
+                let (m, o) = (&mut self.model.mats[i], want.get(&i).copied().unwrap_or(self.orig_mats[i].ov));
+                (m.shade, m.shift, m.toony) = (o.shade, o.shift, o.toony);
+                g.anim.invalidate_material(i);
+            }
+            self.applied = want;
         }
         let st = &self.settings;
         self.frame_time = Duration::from_secs_f32(1.0 / st.fps.max(1.0));
@@ -379,8 +394,16 @@ fn main() {
     let path = arg("--vrm").expect("falta --vrm <ruta>");
     println!("cargar VRM:");
     let t = Instant::now();
-    let model = model::load(&path, arg("--max-tex").and_then(|v| v.parse().ok()).unwrap_or(0));
+    let mut model = model::load(&path, arg("--max-tex").and_then(|v| v.parse().ok()).unwrap_or(0));
     println!("  total carga CPU: {:?}", t.elapsed());
+    let avatar_key = std::path::Path::new(&path).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned());
+    let orig_mats: Vec<ui::MatInfo> = model.mats.iter().map(|m| ui::MatInfo { name: m.name.clone(), ov: ui::MatOv { shade: m.shade, shift: m.shift, toony: m.toony } }).collect();
+    let applied = settings.overrides.get(&avatar_key).cloned().unwrap_or_default();
+    for (&i, o) in &applied {
+        if let Some(m) = model.mats.get_mut(i) {
+            (m.shade, m.shift, m.toony) = (o.shade, o.shift, o.toony);
+        }
+    }
     let bg = arg("--bg").map(|v| gpu::parse_bg(&v).expect("--bg: transparent, green, magenta, blue o #rrggbb"));
     let yaw_cli = arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
     if arg("--yaw").is_some() {
@@ -421,6 +444,7 @@ fn main() {
         let size = arg("--stream-size").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((720, 960));
         (port, spout, size, arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
     });
+    let avatar = std::path::Path::new(&path).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned());
     let mut app = App {
         stream_cfg,
         budget_ms,
@@ -436,6 +460,9 @@ fn main() {
         webcam_launched: false,
         udp_port,
         gpu_name,
+        avatar,
+        orig_mats,
+        applied,
         fps_now: 0.0,
         bg,
         start: now,

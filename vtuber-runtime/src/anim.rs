@@ -68,6 +68,13 @@ impl Animator {
         }
     }
 
+    /// Fuerza a reescribir el uniforme de un material en el proximo frame (cuando cambia su valor base).
+    pub fn invalidate_material(&mut self, i: usize) {
+        if let Some(d) = self.last_delta.get_mut(i) {
+            d.color = [f32::NAN; 4]; // NaN nunca es igual a nada, asi que la comparacion siempre detecta cambio
+        }
+    }
+
     /// Sube a la GPU solo lo que cambio desde el ultimo frame.
     pub fn apply(&mut self, m: &Model, r: &Renderer, queue: &wgpu::Queue) {
         let eff = effective(&m.exprs, &self.weights);
