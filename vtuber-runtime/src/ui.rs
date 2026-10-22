@@ -8,6 +8,51 @@ pub struct Settings {
     pub yaw_deg: f32,
     pub zoom: f32,
     pub lift: f32,
+    pub upscale: bool, // reescala la salida al tamaño base en vez de dejar que OBS la estire
+    pub webcam: bool,  // lanza el rastreador de webcam
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { fps: 60.0, budget_ms: 6.0, yaw_deg: 0.0, zoom: 1.0, lift: 0.0, upscale: false, webcam: false }
+    }
+}
+
+impl Settings {
+    /// Lee valores de un JSON; lo que falte o este fuera de rango vuelve a un valor valido.
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        let d = Self::default();
+        let f = |k: &str, d: f32, lo: f32, hi: f32| v[k].as_f64().map_or(d, |x| (x as f32).clamp(lo, hi));
+        Self {
+            fps: f("fps", d.fps, 10.0, 144.0),
+            budget_ms: f("budget_ms", d.budget_ms, 0.0, 20.0),
+            yaw_deg: f("yaw_deg", d.yaw_deg, -180.0, 180.0),
+            zoom: f("zoom", d.zoom, 0.5, 3.0),
+            lift: f("lift", d.lift, -0.5, 0.5),
+            upscale: v["upscale"].as_bool().unwrap_or(d.upscale),
+            webcam: v["webcam"].as_bool().unwrap_or(d.webcam),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({ "fps": self.fps, "budget_ms": self.budget_ms, "yaw_deg": self.yaw_deg, "zoom": self.zoom, "lift": self.lift, "upscale": self.upscale, "webcam": self.webcam })
+    }
+
+    fn path() -> Option<std::path::PathBuf> {
+        std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("vtuber-runtime").join("settings.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).map(|v| Self::from_json(&v)).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(p) = Self::path() else { return };
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        if let Err(e) = std::fs::write(&p, self.to_json().to_string()) {
+            println!("no se pudieron guardar los ajustes en {}: {e}", p.display());
+        }
+    }
 }
 
 /// Lo que el panel muestra pero no edita.
@@ -15,6 +60,8 @@ pub struct Status {
     pub tracking: bool,
     pub fps: f32,
     pub output: Option<String>,
+    pub gpu: String,
+    pub note: Option<String>, // aviso del rastreador de webcam
 }
 
 pub struct Ui {
@@ -73,6 +120,7 @@ impl Ui {
 
 fn panel(ui: &mut egui::Ui, s: &mut Settings, st: &Status) {
     egui::Window::new("Ajustes (F1)").default_pos([8.0, 8.0]).resizable(false).show(ui.ctx(), |ui| {
+        ui.label(format!("GPU: {}", st.gpu));
         ui.label(format!("Tracking: {}   |   {:.0} fps", if st.tracking { "conectado" } else { "sin señal (animación de prueba)" }, st.fps));
         match &st.output {
             Some(o) => ui.label(format!("Salida: {o}")),
@@ -85,5 +133,25 @@ fn panel(ui: &mut egui::Ui, s: &mut Settings, st: &Status) {
         ui.separator();
         ui.add(egui::Slider::new(&mut s.fps, 10.0..=144.0).text("límite de fps"));
         ui.add(egui::Slider::new(&mut s.budget_ms, 0.0..=20.0).text("presupuesto GPU (ms, 0 = sin resolución dinámica)"));
+        ui.checkbox(&mut s.upscale, "reescalar la salida al tamaño base (OBS no ve cambios de tamaño)");
+        ui.checkbox(&mut s.webcam, "rastreo con webcam (MediaPipe)");
+        if let Some(n) = &st.note {
+            ui.label(n);
+        }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ajustes_ida_y_vuelta_y_valores_fuera_de_rango() {
+        let s = Settings { fps: 30.0, budget_ms: 9.5, yaw_deg: -40.0, zoom: 1.5, lift: 0.1, upscale: true, webcam: true };
+        assert!(Settings::from_json(&s.to_json()) == s);
+        let raro = serde_json::json!({ "fps": 9999, "zoom": -3, "upscale": "si", "yaw_deg": null });
+        let r = Settings::from_json(&raro);
+        assert_eq!((r.fps, r.zoom, r.upscale, r.yaw_deg), (144.0, 0.5, false, 0.0)); // se acota o vuelve al valor por defecto
+        assert!(Settings::from_json(&serde_json::json!(42)) == Settings::default());
+    }
 }

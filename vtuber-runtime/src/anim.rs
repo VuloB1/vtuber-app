@@ -1,7 +1,7 @@
 // Pose y expresiones: traduce pesos de expresion y rotaciones de hueso a buffers de GPU.
 use crate::{
     gpu::Renderer,
-    model::{Expression, Kind, MatDelta, Model, Override},
+    model::{Expression, Kind, Look, MatDelta, Model, Override},
     tracking,
 };
 use glam::{EulerRot, Quat};
@@ -20,6 +20,7 @@ pub struct Animator {
     springs: crate::spring::Springs,
     last_t: std::time::Instant,
     last_delta: Vec<MatDelta>, // ultimo cambio de material subido a la GPU
+    look: Look,
     flip: bool, // modelo que mira a +Z (VRM 1.0): las poses calibradas para VRM 0.x se reflejan
 }
 
@@ -43,6 +44,7 @@ impl Animator {
             springs: m.springs.clone(),
             last_t: std::time::Instant::now(),
             last_delta: vec![MatDelta::default(); m.mats.len()],
+            look: m.look,
             flip: m.front_yaw == 0.0,
             by_name,
         }
@@ -189,6 +191,21 @@ impl Animator {
                 self.set_expression(n, w, SMOOTH);
             }
         }
+        // Avatares sin Perfect Sync: la mirada sale de los blendshapes eyeLook* (los de Perfect Sync ya mueven los ojos por si mismos)
+        if !self.perfect_sync {
+            let (h, v) = gaze(get);
+            if self.look.expr {
+                for (n, w) in [("lookleft", h.max(0.0)), ("lookright", (-h).max(0.0)), ("lookup", v.max(0.0)), ("lookdown", (-v).max(0.0))] {
+                    self.set_expression(n, w, SMOOTH);
+                }
+            } else {
+                let pitch = if v > 0.0 { v * self.look.up } else { v * self.look.down };
+                let q = Quat::from_euler(EulerRot::YXZ, (h * self.look.h).to_radians(), pitch.to_radians(), 0.0);
+                for eye in ["leftEye", "rightEye"] {
+                    self.set_bone(m, eye, q, SMOOTH);
+                }
+            }
+        }
         // shortcut: signos y ejes de la cabeza sin probar con un iPhone real; invertir yaw/roll aqui si va al reves.
         if let Some([pitch, yaw, roll, ..]) = f.head {
             let q = Quat::from_euler(EulerRot::YXZ, (-yaw).to_radians(), (-pitch).to_radians(), roll.to_radians());
@@ -196,6 +213,15 @@ impl Animator {
             self.set_bone(m, "head", Quat::IDENTITY.slerp(q, 0.6), SMOOTH);
         }
     }
+}
+
+/// Mirada en -1..1 a partir de los blendshapes ARKit: (horizontal, positivo = hacia la izquierda del personaje; vertical, positivo = arriba).
+fn gaze(get: impl Fn(&str) -> f32) -> (f32, f32) {
+    let left = (get("eyeLookOut_L") + get("eyeLookIn_R")) / 2.0;
+    let right = (get("eyeLookOut_R") + get("eyeLookIn_L")) / 2.0;
+    let up = (get("eyeLookUp_L") + get("eyeLookUp_R")) / 2.0;
+    let down = (get("eyeLookDown_L") + get("eyeLookDown_R")) / 2.0;
+    (left - right, up - down)
 }
 
 /// Pesos que se aplican de verdad: expresiones binarias redondeadas y familias (parpadeo, boca, mirada) atenuadas por los overrides de VRM 1.0.
@@ -230,6 +256,18 @@ mod tests {
 
     fn ex(preset: &str, binary: bool, blink: Override) -> Expression {
         Expression { preset: preset.into(), binary, override_blink: blink, ..Default::default() }
+    }
+
+    #[test]
+    fn mirada_a_partir_de_blendshapes() {
+        let b = |k: &str| match k {
+            "eyeLookOut_L" | "eyeLookIn_R" => 0.8, // los dos ojos miran hacia la izquierda del personaje
+            "eyeLookDown_L" | "eyeLookDown_R" => 0.4,
+            _ => 0.0,
+        };
+        let (h, v) = gaze(b);
+        assert!((h - 0.8).abs() < 1e-6 && (v + 0.4).abs() < 1e-6);
+        assert_eq!(gaze(|_| 0.0), (0.0, 0.0));
     }
 
     #[test]

@@ -205,7 +205,23 @@ pub struct Image {
     pub linear: bool, // datos (mapa de normales), no color: se sube sin sRGB
 }
 
+/// Como mira el avatar: con huesos de ojos o con expresiones lookUp/Down/Left/Right, y hasta cuantos grados.
+#[derive(Clone, Copy)]
+pub struct Look {
+    pub expr: bool,
+    pub h: f32,
+    pub up: f32,
+    pub down: f32,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { expr: false, h: 10.0, up: 10.0, down: 10.0 }
+    }
+}
+
 pub struct Model {
+    pub look: Look,
     pub verts: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub prims: Vec<Prim>,
@@ -677,8 +693,27 @@ pub fn load(path: &str, max_tex: u32) -> Model {
     }
     // VRM 0.x mira a -Z y VRM 1.0 a +Z
     let front_yaw = if vrm1.is_object() || !vrm.is_object() { 0.0 } else { std::f32::consts::PI };
+    let look = if vrm1.is_object() {
+        let r = |k: &str| vrm1["lookAt"][k]["outputScale"].as_f64().map(|x| x as f32);
+        let d = Look::default();
+        Look {
+            expr: vrm1["lookAt"]["type"].as_str() == Some("expression"),
+            h: (r("rangeMapHorizontalInner").unwrap_or(d.h) + r("rangeMapHorizontalOuter").unwrap_or(d.h)) / 2.0,
+            up: r("rangeMapVerticalUp").unwrap_or(d.up),
+            down: r("rangeMapVerticalDown").unwrap_or(d.down),
+        }
+    } else {
+        let r = |k: &str| vrm["firstPerson"][k]["yRange"].as_f64().map(|x| x as f32);
+        let d = Look::default();
+        Look {
+            expr: vrm["firstPerson"]["lookAtTypeName"].as_str() == Some("BlendShape"),
+            h: (r("lookAtHorizontalInner").unwrap_or(d.h) + r("lookAtHorizontalOuter").unwrap_or(d.h)) / 2.0,
+            up: r("lookAtVerticalUp").unwrap_or(d.up),
+            down: r("lookAtVerticalDown").unwrap_or(d.down),
+        }
+    };
     let springs = if vrm1.is_object() { crate::spring::Springs::new_vrm1(&rig, &ext["extensions"]["VRMC_springBone"]) } else { crate::spring::Springs::new(&rig, vrm) };
-    Model { verts, indices, prims, mats, images, rig, exprs, springs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
+    Model { look, verts, indices, prims, mats, images, rig, exprs, springs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
 }
 
 #[cfg(test)]

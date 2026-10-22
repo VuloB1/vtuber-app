@@ -1,4 +1,4 @@
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--spout nombre] [--stream-size WxH] [--stream-fps N] [--budget ms] [--max-tex px] [--normal-priority]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--spout nombre] [--stream-size WxH] [--stream-fps N] [--budget ms] [--max-tex px] [--normal-priority] [--upscale] [--webcam]
 mod anim;
 mod gpu;
 mod model;
@@ -8,6 +8,7 @@ mod stream;
 mod tracking;
 mod ui;
 mod vrm;
+mod webcam;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::{
@@ -46,6 +47,13 @@ struct App {
     connected: bool,
     frame_time: Duration,
     settings: ui::Settings,
+    saved: ui::Settings, // ultimo estado escrito a disco
+    last_save: Instant,
+    webcam: webcam::Webcam,
+    webcam_note: Option<String>,
+    webcam_launched: bool,
+    udp_port: u16,
+    gpu_name: String,
     fps_now: f32,
     gfx: Option<Gfx>,
     next_frame: Instant,
@@ -110,7 +118,10 @@ impl ApplicationHandler for App {
             return;
         }
         match ev {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                self.settings.save();
+                el.exit()
+            }
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(k), state: ElementState::Pressed, .. }, .. } => match k {
                 KeyCode::ArrowLeft => self.settings.yaw_deg -= 5.0,
                 KeyCode::ArrowRight => self.settings.yaw_deg += 5.0,
@@ -137,7 +148,7 @@ impl ApplicationHandler for App {
                 let mut enc = g.device.create_command_encoder(&Default::default());
                 g.renderer.render(&g.queue, &mut enc, &view, &g.depth, g.config.width as f32 / g.config.height as f32);
                 let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(g.ui_format), ..Default::default() });
-                let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()) };
+                let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()), gpu: self.gpu_name.clone(), note: self.webcam_note.clone() };
                 g.ui.draw(&g.window, &g.device, &g.queue, &mut enc, &ui_view, [g.config.width, g.config.height], &mut self.settings, &status);
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
@@ -165,6 +176,36 @@ impl App {
     fn tick(&mut self) -> bool {
         let Some(g) = self.gfx.as_mut() else { return false };
         let t0 = Instant::now();
+        // rastreador de webcam: se lanza o detiene segun la casilla, y la casilla se apaga si no pudo arrancar o se cerro solo
+        let alive = self.webcam.running();
+        if self.settings.webcam && !alive {
+            if self.webcam_launched {
+                self.webcam_note = Some("el rastreador se cerró (¿la cámara está en uso?)".into());
+                self.settings.webcam = false;
+                self.webcam_launched = false;
+            } else {
+                match self.webcam.start(self.udp_port) {
+                    Ok(()) => {
+                        self.webcam_launched = true;
+                        self.webcam_note = None;
+                    }
+                    Err(e) => {
+                        self.webcam_note = Some(e);
+                        self.settings.webcam = false;
+                    }
+                }
+            }
+        } else if !self.settings.webcam && alive {
+            self.webcam.stop();
+            self.webcam_launched = false;
+        }
+        if self.last_save.elapsed() > Duration::from_secs(2) {
+            self.last_save = Instant::now();
+            if self.settings != self.saved {
+                self.settings.save();
+                self.saved = self.settings.clone();
+            }
+        }
         let st = &self.settings;
         self.frame_time = Duration::from_secs_f32(1.0 / st.fps.max(1.0));
         g.renderer.yaw = self.yaw + st.yaw_deg.to_radians();
@@ -172,6 +213,7 @@ impl App {
         (g.renderer.zoom, g.renderer.lift) = (st.zoom, st.lift);
         if let Some(o) = g.stream.as_mut() {
             o.set_budget(st.budget_ms);
+            o.set_upscale(st.upscale);
         }
         let time = self.start.elapsed().as_secs_f32();
         g.anim.idle(&self.model, time);
@@ -311,7 +353,11 @@ fn main() {
     if !args.iter().any(|a| a == "--normal-priority") {
         lower_priority();
     }
-    let fps: f64 = arg("--fps").and_then(|v| v.parse().ok()).unwrap_or(60.0);
+    let mut settings = ui::Settings::load();
+    if let Some(v) = arg("--fps").and_then(|v| v.parse().ok()) {
+        settings.fps = v;
+    }
+    let fps = settings.fps as f64;
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
@@ -328,6 +374,7 @@ fn main() {
         .find(|a| want.as_ref().is_none_or(|w| a.get_info().name.to_lowercase().contains(w)))
         .expect("no hay GPU que coincida con --gpu");
     println!("Usando: {}", adapter.get_info().name);
+    let gpu_name = adapter.get_info().name;
 
     let path = arg("--vrm").expect("falta --vrm <ruta>");
     println!("cargar VRM:");
@@ -336,15 +383,24 @@ fn main() {
     println!("  total carga CPU: {:?}", t.elapsed());
     let bg = arg("--bg").map(|v| gpu::parse_bg(&v).expect("--bg: transparent, green, magenta, blue o #rrggbb"));
     let yaw_cli = arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    if arg("--yaw").is_some() {
+        settings.yaw_deg = yaw_cli;
+    }
+    settings.upscale |= args.iter().any(|a| a == "--upscale");
+    settings.webcam |= args.iter().any(|a| a == "--webcam");
     let model_front = model.front_yaw;
-    let budget_ms: f32 = arg("--budget").and_then(|v| v.parse().ok()).unwrap_or(6.0);
+    if let Some(v) = arg("--budget").and_then(|v| v.parse().ok()) {
+        settings.budget_ms = v;
+    }
+    let budget_ms = settings.budget_ms;
     let yaw = model_front + yaw_cli.to_radians();
 
     if let Some(out) = arg("--shot") {
         let t = arg("--t").and_then(|v| v.parse().ok()).unwrap_or(0.0);
         return shot(&adapter, &model, yaw, bg, t, arg("--packet"), &out);
     }
-    let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(49983);
+    let udp_port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(49983);
+    let port = udp_port;
     let track = match tracking::spawn(port, arg("--phone")) {
         Ok(s) => {
             println!("escuchando tracking (iFacialMocap) en UDP {port}; IP del PC para el iPhone: {}", tracking::local_ip().unwrap_or("?".into()));
@@ -372,7 +428,14 @@ fn main() {
         adapter,
         model,
         yaw: model_front,
-        settings: ui::Settings { fps: fps as f32, budget_ms, yaw_deg: yaw_cli, zoom: 1.0, lift: 0.0 },
+        saved: settings.clone(),
+        settings,
+        last_save: now,
+        webcam: webcam::Webcam::default(),
+        webcam_note: None,
+        webcam_launched: false,
+        udp_port,
+        gpu_name,
         fps_now: 0.0,
         bg,
         start: now,
