@@ -1,12 +1,13 @@
 // Renderizador: sube el Model a la GPU y lo dibuja con skinning y sombreado toon simple.
-use crate::model::{Model, Vertex};
+use crate::model::{MatDelta, Material, Model, Vertex};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
 const SHADER: &str = r#"
 struct Globals { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 // params: cutoff, modo alfa, tiene_textura, tiene_textura_sombra; toon: shift, toony, ancho contorno, modo contorno; rim: rgb, potencia; misc: rim_lift, tiene_normal, escala_normal
-struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f32>, ocol: vec4<f32>, emi: vec4<f32>, rim: vec4<f32>, misc: vec4<f32> };
+// uv0/uv1: transformacion afin de UV; mc: factor matcap, tiene_matcap; anim: scroll x, y, giro, tiene_textura_rim
+struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f32>, ocol: vec4<f32>, emi: vec4<f32>, rim: vec4<f32>, misc: vec4<f32>, uv0: vec4<f32>, uv1: vec4<f32>, mc: vec4<f32>, anim: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
 @group(0) @binding(2) var<storage, read> morph: array<vec4<f32>>; // delta de posicion por vertice global
@@ -15,13 +16,15 @@ struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f3
 @group(1) @binding(2) var samp: sampler;
 @group(1) @binding(3) var shade_tex: texture_2d<f32>;
 @group(1) @binding(4) var norm_tex: texture_2d<f32>;
+@group(1) @binding(5) var matcap_tex: texture_2d<f32>;
+@group(1) @binding(6) var rim_tex: texture_2d<f32>;
 
 struct VIn {
     @location(0) pos: vec3<f32>, @location(1) nor: vec3<f32>, @location(2) uv: vec2<f32>,
-    @location(3) j: vec4<u32>, @location(4) w: vec4<f32>,
+    @location(3) j: vec4<u32>, @location(4) w: vec4<f32>, @location(5) tan: vec4<f32>,
     @builtin(vertex_index) vi: u32,
 };
-struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) wpos: vec3<f32> };
+struct VOut { @builtin(position) clip: vec4<f32>, @location(0) nor: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) wpos: vec3<f32>, @location(3) tan: vec4<f32> };
 
 fn skinned(v: VIn, outline: bool) -> VOut {
     let skin = joints[v.j.x] * v.w.x + joints[v.j.y] * v.w.y + joints[v.j.z] * v.w.z + joints[v.j.w] * v.w.w;
@@ -38,32 +41,62 @@ fn skinned(v: VIn, outline: bool) -> VOut {
     o.nor = n;
     o.uv = v.uv;
     o.wpos = wp;
+    o.tan = vec4<f32>(normalize((skin * vec4<f32>(v.tan.xyz, 0.0)).xyz), v.tan.w);
     return o;
 }
 @vertex fn vs(v: VIn) -> VOut { return skinned(v, false); }
 @vertex fn vs_outline(v: VIn) -> VOut { return skinned(v, true); }
 
+// UV del material: transformacion de textura y luego animacion (scroll y giro)
+fn tuv(uv: vec2<f32>) -> vec2<f32> {
+    var p = vec2<f32>(dot(m.uv0.xy, uv) + m.uv0.z, dot(m.uv1.xy, uv) + m.uv1.z);
+    let t = g.light.w;
+    p = p + m.anim.xy * t;
+    if (m.anim.z != 0.0) {
+        let a = m.anim.z * t * 6.2831853;
+        let d = p - vec2<f32>(0.5);
+        p = vec2<f32>(cos(a) * d.x - sin(a) * d.y, sin(a) * d.x + cos(a) * d.y) + vec2<f32>(0.5);
+    }
+    return p;
+}
+
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let uv = tuv(i.uv);
     var t = vec4<f32>(1.0);
-    if (m.params.z > 0.5) { t = textureSample(tex, samp, i.uv); }
+    if (m.params.z > 0.5) { t = textureSample(tex, samp, uv); }
     var nm = vec3<f32>(0.5, 0.5, 1.0);
-    if (m.misc.y > 0.5) { nm = textureSample(norm_tex, samp, i.uv).xyz; }
+    if (m.misc.y > 0.5) { nm = textureSample(norm_tex, samp, uv).xyz; }
+    var rim_c = m.rim.rgb;
+    if (m.anim.w > 0.5) { rim_c = rim_c * textureSample(rim_tex, samp, uv).rgb; }
     let dpx = dpdx(i.wpos);
     let dpy = dpdy(i.wpos);
-    let duvx = dpdx(i.uv);
-    let duvy = dpdy(i.uv);
+    let duvx = dpdx(uv);
+    let duvy = dpdy(uv);
     let a = m.base.a * t.a;
     if (m.params.y > 0.5 && m.params.y < 1.5 && a < m.params.x) { discard; }
-    var n = normalize(i.nor);
+    let ng = normalize(i.nor);
+    var n = ng;
     if (!front) { n = -n; }
-    // shortcut: tangentes por derivadas de pantalla (como el visor de referencia de glTF), no del atributo TANGENT; mejorar si se ven costuras en UV espejadas.
     if (m.misc.y > 0.5) {
-        let det = duvx.x * duvy.y - duvy.x * duvx.y;
-        if (abs(det) > 1e-20) {
-            let t0 = (duvy.y * dpx - duvx.y * dpy) / det;
-            var tg = normalize(t0 - n * dot(n, t0));
-            if (!front) { tg = -tg; }
-            let bt = cross(n, tg);
+        // tangente del modelo si la trae; si no, por derivadas de pantalla (como el visor de referencia de glTF)
+        var tg = vec3<f32>(0.0);
+        var bt = vec3<f32>(0.0);
+        var ok = false;
+        if (i.tan.w != 0.0) {
+            tg = normalize(i.tan.xyz - ng * dot(ng, i.tan.xyz));
+            bt = cross(ng, tg) * i.tan.w;
+            ok = true;
+        } else {
+            let det = duvx.x * duvy.y - duvy.x * duvx.y;
+            if (abs(det) > 1e-20) {
+                let t0 = (duvy.y * dpx - duvx.y * dpy) / det;
+                tg = normalize(t0 - ng * dot(ng, t0));
+                bt = cross(ng, tg);
+                ok = true;
+            }
+        }
+        if (ok) {
+            if (!front) { tg = -tg; bt = -bt; }
             let tn = nm * 2.0 - 1.0;
             n = normalize(tg * (tn.x * m.misc.z) + bt * (tn.y * m.misc.z) + n * tn.z);
         }
@@ -72,17 +105,24 @@ fn skinned(v: VIn, outline: bool) -> VOut {
     let w = max(1.0 - m.toon.y, 0.001);
     let lit = smoothstep(-w, w, dot(n, g.light.xyz) + m.toon.x);
     var shade = m.shade.rgb * t.rgb;
-    if (m.params.w > 0.5) { shade = m.shade.rgb * textureSample(shade_tex, samp, i.uv).rgb; }
+    if (m.params.w > 0.5) { shade = m.shade.rgb * textureSample(shade_tex, samp, uv).rgb; }
     var rgb = mix(shade, m.base.rgb * t.rgb, lit);
     let v = normalize(g.eye.xyz - i.wpos);
-    rgb = rgb + pow(clamp(1.0 - dot(n, v) + m.misc.x, 0.0, 1.0), m.rim.w) * m.rim.rgb + m.emi.rgb;
+    rgb = rgb + pow(clamp(1.0 - dot(n, v) + m.misc.x, 0.0, 1.0), m.rim.w) * rim_c + m.emi.rgb;
+    if (m.mc.w > 0.5) {
+        // matcap como MToon: ejes horizontal y vertical respecto a la vista; v invertida porque la textura va de arriba abajo
+        let wx = normalize(vec3<f32>(v.z, 0.0, -v.x));
+        let wy = cross(v, wx);
+        let muv = vec2<f32>(0.5) + 0.5 * vec2<f32>(dot(wx, n), -dot(wy, n));
+        rgb = rgb + textureSample(matcap_tex, samp, muv).rgb * m.mc.rgb;
+    }
     return vec4<f32>(rgb, select(1.0, a, m.params.y > 1.5));
 }
 
 @fragment fn fs_outline(i: VOut) -> @location(0) vec4<f32> {
     if (m.params.y > 0.5 && m.params.y < 1.5) {
         var t = vec4<f32>(1.0);
-        if (m.params.z > 0.5) { t = textureSample(tex, samp, i.uv); }
+        if (m.params.z > 0.5) { t = textureSample(tex, samp, tuv(i.uv)); }
         if (m.base.a * t.a < m.params.x) { discard; }
     }
     return vec4<f32>(m.ocol.rgb, 1.0);
@@ -99,6 +139,7 @@ pub struct Renderer {
     morph: wgpu::Buffer,
     frame_bg: wgpu::BindGroup,
     mat_bgs: Vec<wgpu::BindGroup>,
+    mat_ubs: Vec<wgpu::Buffer>,
     // [opaco con cull, opaco sin cull, blend sin cull]
     pipes: [wgpu::RenderPipeline; 3],
     outline_pipe: wgpu::RenderPipeline,
@@ -107,6 +148,7 @@ pub struct Renderer {
     center: glam::Vec3,
     height: f32,
     pub yaw: f32,
+    pub time: f32, // segundos; anima las UV de los materiales
     pub zoom: f32,
     pub lift: f32, // desplazamiento vertical de la camara, en alturas del avatar
     pub bg: wgpu::Color, // fondo; alfa 0 = transparente
@@ -176,6 +218,8 @@ impl Renderer {
                 bgl(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), wgpu::ShaderStages::FRAGMENT),
                 bgl(3, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
                 bgl(4, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
+                bgl(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
+                bgl(6, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -187,28 +231,27 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 2, resource: morph.as_entire_binding() },
             ],
         });
-        let mat_bgs = m
+        let mat_ubs: Vec<wgpu::Buffer> = m
             .mats
             .iter()
             .map(|mat| {
-                let [b, s, o, e, rm] = [mat.base, [mat.shade[0], mat.shade[1], mat.shade[2], 1.0], [mat.outline_color[0], mat.outline_color[1], mat.outline_color[2], 1.0], [mat.emission[0], mat.emission[1], mat.emission[2], 0.0], [mat.rim[0], mat.rim[1], mat.rim[2], mat.rim_power]];
-                let mut u = [0f32; 32];
-                for (k, v) in [
-                    b, s,
-                    [mat.cutoff, mat.alpha_mode as f32, mat.image.is_some() as u32 as f32, mat.shade_image.is_some() as u32 as f32],
-                    [mat.shift, mat.toony, mat.outline_width, mat.outline_mode as f32],
-                    o, e, rm, [mat.rim_lift, mat.normal_image.is_some() as u32 as f32, mat.normal_scale, 0.0],
-                ].iter().enumerate() {
-                    u[k * 4..k * 4 + 4].copy_from_slice(v);
-                }
-                let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: None,
-                    contents: bytemuck::cast_slice(&u),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
+                    contents: bytemuck::cast_slice(&mat_uniform(mat, &MatDelta::default())),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
+            })
+            .collect();
+        let mat_bgs = m
+            .mats
+            .iter()
+            .zip(&mat_ubs)
+            .map(|(mat, ub)| {
                 let view = mat.image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 let shade_view = mat.shade_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 let normal_view = mat.normal_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
+                let matcap_view = mat.matcap_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
+                let rim_view = mat.rim_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &mat_layout,
@@ -218,6 +261,8 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shade_view) },
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&matcap_view) },
+                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&rim_view) },
                     ],
                 })
             })
@@ -232,7 +277,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&frame_layout), Some(&mat_layout)],
             immediate_size: 0,
         });
-        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32x4, 4 => Float32x4];
+        let attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32x4, 4 => Float32x4, 5 => Float32x4];
         let pipe = |cull: Option<wgpu::Face>, blend: bool, vs: &str, fs: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,
@@ -296,7 +341,12 @@ impl Renderer {
             .collect();
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, zoom: 1.0, lift: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, mat_ubs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, time: 0.0, zoom: 1.0, lift: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
+    }
+
+    /// Reescribe el uniforme de un material con los cambios que piden las expresiones.
+    pub fn set_material(&self, queue: &wgpu::Queue, i: usize, mat: &Material, d: &MatDelta) {
+        queue.write_buffer(&self.mat_ubs[i], 0, bytemuck::cast_slice(&mat_uniform(mat, d)));
     }
 
     pub fn set_joints(&self, queue: &wgpu::Queue, mats: &[glam::Mat4]) {
@@ -323,6 +373,7 @@ impl Renderer {
         let mut u = [0f32; 24];
         u[..16].copy_from_slice(&vp.to_cols_array());
         u[16..19].copy_from_slice(&light.to_array());
+        u[19] = self.time;
         u[20..23].copy_from_slice(&eye.to_array());
         queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&u));
 
@@ -376,6 +427,36 @@ pub fn depth_view(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
         .create_view(&Default::default())
 }
 
+/// Uniforme de un material (12 vec4, mismo orden que `struct Mat` del shader) con los deltas de expresion sumados.
+fn mat_uniform(mat: &Material, d: &MatDelta) -> [f32; 48] {
+    let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let base = [0, 1, 2, 3].map(|k| mat.base[k] + d.color[k]);
+    let (s, o, e, rm, mc) = (add(mat.shade, d.shade), add(mat.outline_color, d.outline), add(mat.emission, d.emission), add(mat.rim, d.rim), add(mat.matcap, d.matcap));
+    let uv = [0, 1, 2, 3].map(|k| mat.uv[k] + d.uv[k]);
+    let (c, sn) = (mat.uv_rot.cos(), mat.uv_rot.sin());
+    let mut u = [0f32; 48];
+    for (k, v) in [
+        base,
+        [s[0], s[1], s[2], 1.0],
+        [mat.cutoff, mat.alpha_mode as f32, mat.image.is_some() as u32 as f32, mat.shade_image.is_some() as u32 as f32],
+        [mat.shift, mat.toony, mat.outline_width, mat.outline_mode as f32],
+        [o[0], o[1], o[2], 1.0],
+        [e[0], e[1], e[2], 0.0],
+        [rm[0], rm[1], rm[2], mat.rim_power],
+        [mat.rim_lift, mat.normal_image.is_some() as u32 as f32, mat.normal_scale, 0.0],
+        [c * uv[2], sn * uv[3], uv[0], 0.0], // u' = cos*sx*u + sin*sy*v + ox
+        [-sn * uv[2], c * uv[3], uv[1], 0.0], // v' = -sin*sx*u + cos*sy*v + oy
+        [mc[0], mc[1], mc[2], mat.matcap_image.is_some() as u32 as f32],
+        [mat.uv_anim[0], mat.uv_anim[1], mat.uv_anim[2], mat.rim_image.is_some() as u32 as f32],
+    ]
+    .iter()
+    .enumerate()
+    {
+        u[k * 4..k * 4 + 4].copy_from_slice(v);
+    }
+    u
+}
+
 fn bgl(binding: u32, ty: wgpu::BindingType, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
 }
@@ -422,6 +503,18 @@ pub fn parse_bg(s: &str) -> Option<wgpu::Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uniforme_de_material_con_uv_y_delta() {
+        let mut m = Material::new([1.0, 1.0, 1.0, 1.0]);
+        m.uv = [0.5, 0.25, 2.0, 3.0]; // offset, escala
+        m.rim = [0.1, 0.0, 0.0];
+        let d = MatDelta { rim: [0.2, 0.0, 0.0], uv: [0.5, 0.0, 0.0, 0.0], ..Default::default() };
+        let u = mat_uniform(&m, &d);
+        assert_eq!(&u[32..35], &[2.0, 0.0, 1.0]); // u' = 2u + 1.0 (offset 0.5 + delta 0.5)
+        assert_eq!(&u[36..39], &[0.0, 3.0, 0.25]); // v' = 3v + 0.25
+        assert!((u[24] - 0.3).abs() < 1e-6); // rim base + delta
+    }
+
     #[test]
     fn fondo() {
         assert_eq!(parse_bg("green").unwrap().g, 1.0);

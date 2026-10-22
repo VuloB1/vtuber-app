@@ -10,6 +10,7 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub joints: [u32; 4],
     pub weights: [f32; 4],
+    pub tan: [f32; 4], // xyz + signo; w = 0 si el modelo no trae TANGENT
 }
 
 /// Delta de un morph target guardado solo para los vertices que cambian.
@@ -28,10 +29,43 @@ pub struct Prim {
     pub targets: Vec<Sparse>,
 }
 
+/// Que parte de un material mueve una expresion (VRM 1.0 materialColorBinds/textureTransformBinds, VRM 0.x materialValues).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Color,
+    Emission,
+    Shade,
+    Matcap,
+    Rim,
+    Outline,
+    Uv, // target = [offset x, offset y, escala x, escala y]
+}
+
+pub struct MatBind {
+    pub material: usize,
+    pub kind: Kind,
+    pub target: [f32; 4],
+}
+
+/// Como una expresion apaga otras de su familia (VRM 1.0 overrideBlink/overrideMouth/overrideLookAt).
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Override {
+    #[default]
+    None,
+    Block,
+    Blend,
+}
+
+#[derive(Default)]
 pub struct Expression {
     pub name: String,
     pub preset: String,
     pub binds: Vec<(usize, usize, f32)>, // (malla, target, peso 0..1)
+    pub mat_binds: Vec<MatBind>,
+    pub binary: bool,
+    pub override_blink: Override,
+    pub override_look: Override,
+    pub override_mouth: Override,
 }
 
 pub struct RigNode {
@@ -93,6 +127,68 @@ pub struct Material {
     pub rim_lift: f32,
     pub normal_image: Option<usize>,
     pub normal_scale: f32,
+    pub name: String,
+    pub matcap_image: Option<usize>,
+    pub matcap: [f32; 3], // factor; 0 = sin matcap
+    pub rim_image: Option<usize>,
+    pub uv: [f32; 4], // offset xy, escala xy (KHR_texture_transform / _MainTex)
+    pub uv_rot: f32,
+    pub uv_anim: [f32; 3], // velocidad de scroll x, y y de giro (vueltas/s)
+}
+
+impl Material {
+    pub fn new(base: [f32; 4]) -> Self {
+        Self {
+            base,
+            shade: [0.0; 3],
+            image: None,
+            alpha_mode: 0,
+            cutoff: 0.5,
+            double_sided: false,
+            shade_image: None,
+            shift: 0.0,
+            toony: 0.9,
+            outline_width: 0.0,
+            outline_mode: 0,
+            outline_color: [0.0; 3],
+            emission: [0.0; 3],
+            rim: [0.0; 3],
+            rim_power: 1.0,
+            rim_lift: 0.0,
+            normal_image: None,
+            normal_scale: 1.0,
+            name: String::new(),
+            matcap_image: None,
+            matcap: [0.0; 3],
+            rim_image: None,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            uv_rot: 0.0,
+            uv_anim: [0.0; 3],
+        }
+    }
+}
+
+/// Cambios de material que piden las expresiones activas, sumados sobre el valor base.
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct MatDelta {
+    pub color: [f32; 4],
+    pub emission: [f32; 3],
+    pub shade: [f32; 3],
+    pub matcap: [f32; 3],
+    pub rim: [f32; 3],
+    pub outline: [f32; 3],
+    pub uv: [f32; 4],
+}
+
+/// KHR_texture_transform de la textura base: (offset+escala, rotacion).
+fn texture_transform(raw_mat: &serde_json::Value) -> Option<([f32; 4], f32)> {
+    let t = &raw_mat["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"];
+    if !t.is_object() {
+        return None;
+    }
+    let two = |k: &str, d: [f32; 2]| t[k].as_array().filter(|a| a.len() >= 2).map_or(d, |a| [a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32]);
+    let (o, sc) = (two("offset", [0.0, 0.0]), two("scale", [1.0, 1.0]));
+    Some(([o[0], o[1], sc[0], sc[1]], t["rotation"].as_f64().unwrap_or(0.0) as f32))
 }
 
 /// Imagen RGBA8 con su cadena de mipmaps (nivel 0 primero).
@@ -162,7 +258,19 @@ fn preset0(p: &str) -> &str {
     }
 }
 
-// shortcut: solo morphTargetBinds; se ignoran materialColorBinds, textureTransformBinds, isBinary y overrides de parpadeo/mirada.
+fn ovr(v: &serde_json::Value) -> Override {
+    match v.as_str() {
+        Some("block") => Override::Block,
+        Some("blend") => Override::Blend,
+        _ => Override::None,
+    }
+}
+
+fn f4(v: &serde_json::Value, d: [f32; 4]) -> [f32; 4] {
+    v.as_array().map_or(d, |a| [0, 1, 2, 3].map(|i| a.get(i).and_then(|x| x.as_f64()).map_or(d[i], |x| x as f32)))
+}
+
+// shortcut: el offset/escala de textureTransformBinds se suma al de la textura base, sin mezclar por separado cada eje.
 fn expressions1(e: &serde_json::Value, mesh_of: impl Fn(usize) -> Option<usize>) -> Vec<Expression> {
     let mut out = Vec::new();
     for (group, is_preset) in [("preset", true), ("custom", false)] {
@@ -173,47 +281,86 @@ fn expressions1(e: &serde_json::Value, mesh_of: impl Fn(usize) -> Option<usize>)
                 .flatten()
                 .filter_map(|b| Some((mesh_of(b["node"].as_u64()? as usize)?, b["index"].as_u64()? as usize, b["weight"].as_f64()? as f32)))
                 .collect();
-            out.push(Expression { name: name.clone(), preset: if is_preset { preset0(name).to_string() } else { String::new() }, binds });
+            let mut mat_binds: Vec<MatBind> = x["materialColorBinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| {
+                    let kind = match b["type"].as_str()? {
+                        "color" => Kind::Color,
+                        "emissionColor" => Kind::Emission,
+                        "shadeColor" => Kind::Shade,
+                        "matcapColor" => Kind::Matcap,
+                        "rimColor" => Kind::Rim,
+                        "outlineColor" => Kind::Outline,
+                        _ => return None,
+                    };
+                    Some(MatBind { material: b["material"].as_u64()? as usize, kind, target: f4(&b["targetValue"], [0.0; 4]) })
+                })
+                .collect();
+            for b in x["textureTransformBinds"].as_array().into_iter().flatten() {
+                let (o, sc) = (f4(&b["offset"], [0.0; 4]), f4(&b["scale"], [1.0, 1.0, 0.0, 0.0]));
+                if let Some(material) = b["material"].as_u64() {
+                    mat_binds.push(MatBind { material: material as usize, kind: Kind::Uv, target: [o[0], o[1], sc[0], sc[1]] });
+                }
+            }
+            out.push(Expression {
+                name: name.clone(),
+                preset: if is_preset { preset0(name).to_string() } else { String::new() },
+                binds,
+                mat_binds,
+                binary: x["isBinary"].as_bool().unwrap_or(false),
+                override_blink: ovr(&x["overrideBlink"]),
+                override_look: ovr(&x["overrideLookAt"]),
+                override_mouth: ovr(&x["overrideMouth"]),
+            });
         }
     }
     out
 }
 
 /// Material VRMC_materials_mtoon (VRM 1.0). El contorno viene en metros; Material lo guarda en cm.
-// shortcut: sin matcap, rimMultiplyTexture, uvAnimation ni KHR_texture_transform.
-fn mtoon1(mt: &serde_json::Value, g: &gltf::Gltf, m: gltf::Material, base: [f32; 4], image: Option<usize>) -> Material {
+// shortcut: sin uvAnimationMaskTexture (la animacion de UV afecta a toda la textura) y el matcap no mezcla con la iluminacion (rimLightingMixFactor).
+fn mtoon1(mt: &serde_json::Value, g: &gltf::Gltf, m: gltf::Material, raw: &serde_json::Value, base: [f32; 4], image: Option<usize>) -> Material {
     let f = |k: &str, d: f32| mt[k].as_f64().map_or(d, |x| x as f32);
     let v3 = |k: &str, d: [f32; 3]| mt[k].as_array().filter(|a| a.len() >= 3).map_or(d, |a| [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(0.0) as f32));
     let img = |k: &str| mt[k]["index"].as_u64().and_then(|t| g.document.textures().nth(t as usize)).map(|t| t.source().index());
     let normal = m.normal_texture();
-    Material {
-        base,
-        shade: v3("shadeColorFactor", [1.0; 3]),
-        image,
-        alpha_mode: match m.alpha_mode() {
-            gltf::material::AlphaMode::Opaque => 0,
-            gltf::material::AlphaMode::Mask => 1,
-            gltf::material::AlphaMode::Blend => 2,
-        },
-        cutoff: m.alpha_cutoff().unwrap_or(0.5),
-        double_sided: m.double_sided(),
-        shade_image: img("shadeMultiplyTexture"),
-        shift: f("shadingShiftFactor", 0.0),
-        toony: f("shadingToonyFactor", 0.9),
-        outline_width: f("outlineWidthFactor", 0.0) * 100.0,
-        outline_mode: match mt["outlineWidthMode"].as_str() {
-            Some("worldCoordinates") => 1,
-            Some("screenCoordinates") => 2,
-            _ => 0,
-        },
-        outline_color: v3("outlineColorFactor", [0.0; 3]),
-        emission: m.emissive_factor(),
-        rim: v3("parametricRimColorFactor", [0.0; 3]),
-        rim_power: f("parametricRimFresnelPowerFactor", 5.0),
-        rim_lift: f("parametricRimLiftFactor", 0.0),
-        normal_image: normal.as_ref().and_then(|n| g.document.textures().nth(n.texture().index())).map(|t| t.source().index()),
-        normal_scale: normal.map_or(1.0, |n| n.scale()),
+    let mut mat = Material::new(base);
+    mat.name = raw["name"].as_str().unwrap_or("").to_string();
+    mat.shade = v3("shadeColorFactor", [1.0; 3]);
+    mat.image = image;
+    mat.alpha_mode = match m.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => 0,
+        gltf::material::AlphaMode::Mask => 1,
+        gltf::material::AlphaMode::Blend => 2,
+    };
+    mat.cutoff = m.alpha_cutoff().unwrap_or(0.5);
+    mat.double_sided = m.double_sided();
+    mat.shade_image = img("shadeMultiplyTexture");
+    mat.shift = f("shadingShiftFactor", 0.0);
+    mat.toony = f("shadingToonyFactor", 0.9);
+    mat.outline_width = f("outlineWidthFactor", 0.0) * 100.0;
+    mat.outline_mode = match mt["outlineWidthMode"].as_str() {
+        Some("worldCoordinates") => 1,
+        Some("screenCoordinates") => 2,
+        _ => 0,
+    };
+    mat.outline_color = v3("outlineColorFactor", [0.0; 3]);
+    mat.emission = m.emissive_factor();
+    mat.rim = v3("parametricRimColorFactor", [0.0; 3]);
+    mat.rim_power = f("parametricRimFresnelPowerFactor", 5.0);
+    mat.rim_lift = f("parametricRimLiftFactor", 0.0);
+    mat.rim_image = img("rimMultiplyTexture");
+    mat.matcap_image = img("matcapTexture");
+    mat.matcap = if mat.matcap_image.is_some() { v3("matcapFactor", [1.0; 3]) } else { [0.0; 3] };
+    mat.normal_image = normal.as_ref().and_then(|n| g.document.textures().nth(n.texture().index())).map(|t| t.source().index());
+    mat.normal_scale = normal.map_or(1.0, |n| n.scale());
+    if let Some((uv, rot)) = texture_transform(raw) {
+        (mat.uv, mat.uv_rot) = (uv, rot);
     }
+    mat.uv_anim = [f("uvAnimationScrollXSpeedFactor", 0.0), f("uvAnimationScrollYSpeedFactor", 0.0), f("uvAnimationRotationSpeedFactor", 0.0)];
+    mat
 }
 
 /// `max_tex`: lado maximo de las texturas (0 = sin tope); reduce VRAM y tiempo de subida.
@@ -279,32 +426,43 @@ pub fn load(path: &str, max_tex: u32) -> Model {
             let tex = |k: &str| prop("textureProperties", k).and_then(|x| x.as_u64()).and_then(|t| img_of(t as usize));
             let mt = &ext["materials"][i]["extensions"]["VRMC_materials_mtoon"];
             if mt.is_object() {
-                return mtoon1(mt, &g, m, base, pbr.base_color_texture().map(|t| t.texture().source().index()));
+                return mtoon1(mt, &g, m, &ext["materials"][i], base, pbr.base_color_texture().map(|t| t.texture().source().index()));
             }
-            Material {
-                normal_image: m.normal_texture().and_then(|n| img_of(n.texture().index())).or_else(|| tex("_BumpMap")),
-                normal_scale: m.normal_texture().map_or_else(|| fl("_BumpScale", 1.0), |n| n.scale()),
-                base,
-                shade: vec3("_ShadeColor", [base[0] * 0.6, base[1] * 0.6, base[2] * 0.6]),
-                shade_image: tex("_ShadeTexture"),
-                shift: fl("_ShadeShift", 0.0),
-                toony: fl("_ShadeToony", 0.9),
-                outline_width: fl("_OutlineWidth", 0.0),
-                outline_mode: fl("_OutlineWidthMode", 0.0) as u32,
-                outline_color: vec3("_OutlineColor", [0.0; 3]),
-                emission: vec3("_EmissionColor", [0.0; 3]),
-                rim: vec3("_RimColor", [0.0; 3]),
-                rim_power: fl("_RimFresnelPower", 1.0),
-                rim_lift: fl("_RimLift", 0.0),
-                image: pbr.base_color_texture().map(|t| t.texture().source().index()),
-                alpha_mode: match m.alpha_mode() {
-                    gltf::material::AlphaMode::Opaque => 0,
-                    gltf::material::AlphaMode::Mask => 1,
-                    gltf::material::AlphaMode::Blend => 2,
-                },
-                cutoff: m.alpha_cutoff().unwrap_or(0.5),
-                double_sided: m.double_sided(),
+            let mut mat = Material::new(base);
+            mat.name = ext["materials"][i]["name"].as_str().unwrap_or("").to_string();
+            mat.shade = vec3("_ShadeColor", [base[0] * 0.6, base[1] * 0.6, base[2] * 0.6]);
+            mat.shade_image = tex("_ShadeTexture");
+            mat.shift = fl("_ShadeShift", 0.0);
+            mat.toony = fl("_ShadeToony", 0.9);
+            mat.outline_width = fl("_OutlineWidth", 0.0);
+            mat.outline_mode = fl("_OutlineWidthMode", 0.0) as u32;
+            mat.outline_color = vec3("_OutlineColor", [0.0; 3]);
+            mat.emission = vec3("_EmissionColor", [0.0; 3]);
+            mat.rim = vec3("_RimColor", [0.0; 3]);
+            mat.rim_power = fl("_RimFresnelPower", 1.0);
+            mat.rim_lift = fl("_RimLift", 0.0);
+            mat.rim_image = tex("_RimTexture");
+            mat.matcap_image = tex("_SphereAdd");
+            mat.matcap = if mat.matcap_image.is_some() { [1.0; 3] } else { [0.0; 3] };
+            mat.image = pbr.base_color_texture().map(|t| t.texture().source().index());
+            mat.alpha_mode = match m.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => 0,
+                gltf::material::AlphaMode::Mask => 1,
+                gltf::material::AlphaMode::Blend => 2,
+            };
+            mat.cutoff = m.alpha_cutoff().unwrap_or(0.5);
+            mat.double_sided = m.double_sided();
+            mat.normal_image = m.normal_texture().and_then(|n| img_of(n.texture().index())).or_else(|| tex("_BumpMap"));
+            mat.normal_scale = m.normal_texture().map_or_else(|| fl("_BumpScale", 1.0), |n| n.scale());
+            // _MainTex trae [offset x, y, escala x, y]; KHR_texture_transform, si existe, manda
+            if let Some(a) = prop("vectorProperties", "_MainTex").and_then(|x| x.as_array()).filter(|a| a.len() >= 4) {
+                mat.uv = [0, 1, 2, 3].map(|k| a[k].as_f64().unwrap_or(0.0) as f32);
             }
+            if let Some((uv, rot)) = texture_transform(&ext["materials"][i]) {
+                (mat.uv, mat.uv_rot) = (uv, rot);
+            }
+            mat.uv_anim = [fl("_UvAnimScrollX", 0.0), fl("_UvAnimScrollY", 0.0), fl("_UvAnimRotation", 0.0)];
+            mat
         })
         .collect();
 
@@ -382,6 +540,24 @@ pub fn load(path: &str, max_tex: u32) -> Model {
             .map(|a| {
                 a.iter()
                     .map(|e| Expression {
+                        binary: e["isBinary"].as_bool().unwrap_or(false),
+                        mat_binds: e["materialValues"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|b| {
+                                let kind = match b["propertyName"].as_str()? {
+                                    "_Color" => Kind::Color,
+                                    "_EmissionColor" => Kind::Emission,
+                                    "_ShadeColor" => Kind::Shade,
+                                    "_RimColor" => Kind::Rim,
+                                    "_OutlineColor" => Kind::Outline,
+                                    _ => return None, // shortcut: sin _MainTex_ST en 0.x (su orden de componentes no esta contrastado)
+                                };
+                                let name = b["materialName"].as_str()?;
+                                Some(MatBind { material: mats.iter().position(|m| m.name == name)?, kind, target: f4(&b["targetValue"], [0.0; 4]) })
+                            })
+                            .collect(),
                         name: e["name"].as_str().unwrap_or("").to_string(),
                         preset: e["presetName"].as_str().unwrap_or("").to_string(),
                         binds: e["binds"]
@@ -392,6 +568,7 @@ pub fn load(path: &str, max_tex: u32) -> Model {
                                     .collect()
                             })
                             .unwrap_or_default(),
+                        ..Default::default()
                     })
                     .collect()
             })
@@ -418,6 +595,7 @@ pub fn load(path: &str, max_tex: u32) -> Model {
             let n = pos.len();
             let nor: Vec<[f32; 3]> = r.read_normals().map(|i| i.collect()).unwrap_or(vec![[0.0, 0.0, 1.0]; n]);
             let uv: Vec<[f32; 2]> = r.read_tex_coords(0).map(|i| i.into_f32().collect()).unwrap_or(vec![[0.0; 2]; n]);
+            let tan: Vec<[f32; 4]> = r.read_tangents().map(|i| i.collect()).unwrap_or_default();
             let jo: Vec<[u16; 4]> = r.read_joints(0).map(|i| i.into_u16().collect()).unwrap_or_default();
             let we: Vec<[f32; 4]> = r.read_weights(0).map(|i| i.into_f32().collect()).unwrap_or_default();
             let base = verts.len() as u32;
@@ -427,7 +605,7 @@ pub fn load(path: &str, max_tex: u32) -> Model {
                 } else {
                     (jo[k].map(|j| j as u32 + base_joint), we[k])
                 };
-                verts.push(Vertex { pos: pos[k], nor: nor[k], uv: uv[k], joints, weights });
+                verts.push(Vertex { pos: pos[k], nor: nor[k], uv: uv[k], joints, weights, tan: tan.get(k).copied().unwrap_or([0.0; 4]) });
             }
             let first_index = indices.len() as u32;
             match r.read_indices() {
@@ -508,5 +686,20 @@ mod tests {
         assert_eq!(by("blinkLeft").preset, "blink_l");
         assert_eq!(by("jawOpen").preset, "");
         assert!(by("jawOpen").binds.is_empty());
+    }
+
+    #[test]
+    fn binds_de_material_y_overrides_vrm1() {
+        let j: serde_json::Value = serde_json::from_str(
+            r#"{"preset":{"happy":{"isBinary":true,"overrideBlink":"block","overrideMouth":"blend",
+                "materialColorBinds":[{"material":2,"type":"shadeColor","targetValue":[1,0,0,1]},{"material":2,"type":"raro","targetValue":[0,0,0,0]}],
+                "textureTransformBinds":[{"material":1,"scale":[2,2],"offset":[0.5,0]}]}}}"#,
+        )
+        .unwrap();
+        let e = &expressions1(&j, |_| None)[0];
+        assert!(e.binary && e.override_blink == Override::Block && e.override_mouth == Override::Blend && e.override_look == Override::None);
+        assert_eq!(e.mat_binds.len(), 2); // el tipo desconocido se descarta
+        assert!(e.mat_binds[0].kind == Kind::Shade && e.mat_binds[0].material == 2);
+        assert_eq!(e.mat_binds[1].target, [0.5, 0.0, 2.0, 2.0]);
     }
 }

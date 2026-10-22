@@ -24,6 +24,7 @@ struct Group {
     drag: f32,
     hit: f32,
     colliders: Vec<Col>,
+    center: Option<usize>, // nodo cuyo movimiento no cuenta como inercia (campo `center`)
 }
 
 #[derive(Clone)]
@@ -40,6 +41,7 @@ struct Bone {
 pub struct Springs {
     groups: Vec<Group>,
     bones: Vec<Bone>, // padres antes que hijos
+    centers: Vec<Option<Mat4>>, // matriz de mundo del `center` de cada grupo en el frame anterior
     ready: bool,
 }
 
@@ -74,6 +76,7 @@ impl Springs {
                 drag: g["dragForce"].as_f64().unwrap_or(0.4) as f32,
                 hit: g["hitRadius"].as_f64().unwrap_or(0.0) as f32,
                 colliders,
+                center: g["center"].as_i64().filter(|&c| c >= 0 && (c as usize) < rig.nodes.len()).map(|c| c as usize),
             });
             let gi = groups.len() - 1;
             let mut stack: Vec<usize> = g["bones"].as_array().into_iter().flatten().filter_map(|b| b.as_u64()).map(|b| b as usize).rev().collect();
@@ -88,11 +91,11 @@ impl Springs {
                 stack.extend(kids.iter().rev());
             }
         }
-        Self { groups, bones, ready: false }
+        Self { centers: vec![None; groups.len()], groups, bones, ready: false }
     }
 
     /// VRMC_springBone (VRM 1.0): cadenas de joints; cada joint se mueve hacia el siguiente de la lista.
-    // shortcut: ignora `center`; el ultimo joint de cada cadena solo sirve de punta, no se simula.
+    // shortcut: el ultimo joint de cada cadena solo sirve de punta, no se simula.
     pub fn new_vrm1(rig: &Rig, sb: &serde_json::Value) -> Self {
         let f = |v: &serde_json::Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
         let v3 = |v: &serde_json::Value, d: Vec3| v.as_array().filter(|a| a.len() >= 3).map_or(d, |a| Vec3::new(f(&a[0], 0.0), f(&a[1], 0.0), f(&a[2], 0.0)));
@@ -130,6 +133,7 @@ impl Springs {
                     drag: f(&j["dragForce"], 0.5),
                     hit: f(&j["hitRadius"], 0.0),
                     colliders: colliders.clone(),
+                    center: spring["center"].as_u64().filter(|&c| (c as usize) < rig.nodes.len()).map(|c| c as usize),
                 });
                 let axis = rest[a].inverse().transform_point3(rest[b].w_axis.truncate());
                 bones.push(Bone { node: a, group: groups.len() - 1, axis, len: 0.0, cur: Vec3::ZERO, prev: Vec3::ZERO });
@@ -144,11 +148,11 @@ impl Springs {
             d
         };
         bones.sort_by_key(|b| depth(b.node)); // padres antes que hijos aunque los springs vengan desordenados
-        Self { groups, bones, ready: false }
+        Self { centers: vec![None; groups.len()], groups, bones, ready: false }
     }
 
     /// Simula un frame y deja la rotacion resultante de cada hueso en `pose`.
-    // shortcut: ignora `center` y la escala de los nodos; los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
+    // shortcut: ignora la escala de los nodos; los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
     pub fn update(&mut self, rig: &Rig, pose: &mut [Quat], dt: f32) {
         if self.bones.is_empty() {
             return;
@@ -156,6 +160,19 @@ impl Springs {
         let dt = dt.clamp(0.0, 1.0 / 30.0);
         let mut world = Vec::new();
         rig.world(pose, &mut world);
+        // el movimiento del `center` arrastra las posiciones sin generar inercia
+        for (gi, g) in self.groups.iter().enumerate() {
+            let Some(c) = g.center else { continue };
+            let now = world[c];
+            if let (true, Some(prev)) = (self.ready, self.centers[gi]) {
+                let d = now * prev.inverse();
+                for b in self.bones.iter_mut().filter(|b| b.group == gi) {
+                    b.cur = d.transform_point3(b.cur);
+                    b.prev = d.transform_point3(b.prev);
+                }
+            }
+            self.centers[gi] = Some(now);
+        }
         for b in &mut self.bones {
             let n = &rig.nodes[b.node];
             let parent = n.parent.map_or(Mat4::IDENTITY, |p| world[p]);
@@ -205,7 +222,7 @@ mod tests {
 
     #[test]
     fn la_punta_cae_y_conserva_la_longitud() {
-        let g = Group { stiffness: 0.0, gravity: Vec3::NEG_Y * 5.0, drag: 0.2, hit: 0.0, colliders: vec![] };
+        let g = Group { stiffness: 0.0, gravity: Vec3::NEG_Y * 5.0, drag: 0.2, hit: 0.0, colliders: vec![], center: None };
         let (head, len) = (Vec3::ZERO, 0.3);
         let (mut cur, mut prev) = (Vec3::X * len, Vec3::X * len); // horizontal al inicio
         for _ in 0..200 {

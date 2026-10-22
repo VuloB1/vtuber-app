@@ -1,5 +1,9 @@
 // Pose y expresiones: traduce pesos de expresion y rotaciones de hueso a buffers de GPU.
-use crate::{gpu::Renderer, model::Model, tracking};
+use crate::{
+    gpu::Renderer,
+    model::{Expression, Kind, MatDelta, Model, Override},
+    tracking,
+};
 use glam::{EulerRot, Quat};
 use std::collections::HashMap;
 
@@ -15,6 +19,7 @@ pub struct Animator {
     perfect_sync: bool,
     springs: crate::spring::Springs,
     last_t: std::time::Instant,
+    last_delta: Vec<MatDelta>, // ultimo cambio de material subido a la GPU
     flip: bool, // modelo que mira a +Z (VRM 1.0): las poses calibradas para VRM 0.x se reflejan
 }
 
@@ -37,6 +42,7 @@ impl Animator {
             perfect_sync: by_name.contains_key("jawopen"),
             springs: m.springs.clone(),
             last_t: std::time::Instant::now(),
+            last_delta: vec![MatDelta::default(); m.mats.len()],
             flip: m.front_yaw == 0.0,
             by_name,
         }
@@ -62,9 +68,38 @@ impl Animator {
 
     /// Sube a la GPU solo lo que cambio desde el ultimo frame.
     pub fn apply(&mut self, m: &Model, r: &Renderer, queue: &wgpu::Queue) {
+        let eff = effective(&m.exprs, &self.weights);
+        let mut delta = vec![MatDelta::default(); m.mats.len()];
+        for (e, &w) in m.exprs.iter().zip(&eff) {
+            if w <= 0.0 {
+                continue;
+            }
+            for b in &e.mat_binds {
+                let (Some(d), Some(mat)) = (delta.get_mut(b.material), m.mats.get(b.material)) else { continue };
+                let t = b.target;
+                let (slot, from): (&mut [f32], &[f32]) = match b.kind {
+                    Kind::Color => (&mut d.color, &mat.base),
+                    Kind::Emission => (&mut d.emission, &mat.emission),
+                    Kind::Shade => (&mut d.shade, &mat.shade),
+                    Kind::Matcap => (&mut d.matcap, &mat.matcap),
+                    Kind::Rim => (&mut d.rim, &mat.rim),
+                    Kind::Outline => (&mut d.outline, &mat.outline_color),
+                    Kind::Uv => (&mut d.uv, &mat.uv),
+                };
+                for k in 0..slot.len() {
+                    slot[k] += w * (t[k] - from[k]);
+                }
+            }
+        }
+        for (i, d) in delta.iter().enumerate() {
+            if *d != self.last_delta[i] {
+                r.set_material(queue, i, &m.mats[i], d);
+                self.last_delta[i] = *d;
+            }
+        }
         for (mesh, last) in self.last.iter_mut().enumerate() {
             let mut tw = vec![0.0f32; last.len()];
-            for (e, &w) in m.exprs.iter().zip(&self.weights) {
+            for (e, &w) in m.exprs.iter().zip(&eff) {
                 if w <= 0.0 {
                     continue;
                 }
@@ -158,5 +193,49 @@ impl Animator {
             self.set_bone(m, "neck", Quat::IDENTITY.slerp(q, 0.4), SMOOTH);
             self.set_bone(m, "head", Quat::IDENTITY.slerp(q, 0.6), SMOOTH);
         }
+    }
+}
+
+/// Pesos que se aplican de verdad: expresiones binarias redondeadas y familias (parpadeo, boca, mirada) atenuadas por los overrides de VRM 1.0.
+fn effective(exprs: &[Expression], weights: &[f32]) -> Vec<f32> {
+    let mut w: Vec<f32> = exprs.iter().zip(weights).map(|(e, &w)| if e.binary { (w > 0.5) as u32 as f32 } else { w }).collect();
+    let (mut blink, mut look, mut mouth) = (1.0f32, 1.0f32, 1.0f32);
+    for (e, &x) in exprs.iter().zip(&w) {
+        if x > 0.0 {
+            for (o, k) in [(e.override_blink, &mut blink), (e.override_look, &mut look), (e.override_mouth, &mut mouth)] {
+                match o {
+                    Override::Block => *k = 0.0,
+                    Override::Blend => *k *= 1.0 - x,
+                    Override::None => {}
+                }
+            }
+        }
+    }
+    for (e, x) in exprs.iter().zip(w.iter_mut()) {
+        *x *= match e.preset.as_str() {
+            "blink" | "blink_l" | "blink_r" => blink,
+            "lookup" | "lookdown" | "lookleft" | "lookright" => look,
+            "a" | "i" | "u" | "e" | "o" => mouth,
+            _ => 1.0,
+        };
+    }
+    w
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex(preset: &str, binary: bool, blink: Override) -> Expression {
+        Expression { preset: preset.into(), binary, override_blink: blink, ..Default::default() }
+    }
+
+    #[test]
+    fn overrides_y_binarias() {
+        let e = [ex("joy", false, Override::Block), ex("blink", false, Override::None), ex("a", true, Override::None)];
+        assert_eq!(effective(&e, &[0.4, 1.0, 0.6]), vec![0.4, 0.0, 1.0]); // joy bloquea el parpadeo; "a" binaria pasa a 1
+        let e = [ex("joy", false, Override::Blend), ex("blink", false, Override::None)];
+        assert_eq!(effective(&e, &[0.25, 0.8]), vec![0.25, 0.6]); // blend: parpadeo * (1 - 0.25)
+        assert_eq!(effective(&e, &[0.0, 0.8]), vec![0.0, 0.8]); // sin peso no atenua
     }
 }

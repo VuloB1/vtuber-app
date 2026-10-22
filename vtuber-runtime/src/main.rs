@@ -168,6 +168,7 @@ impl App {
         let st = &self.settings;
         self.frame_time = Duration::from_secs_f32(1.0 / st.fps.max(1.0));
         g.renderer.yaw = self.yaw + st.yaw_deg.to_radians();
+        g.renderer.time = self.start.elapsed().as_secs_f32();
         (g.renderer.zoom, g.renderer.lift) = (st.zoom, st.lift);
         if let Some(o) = g.stream.as_mut() {
             o.set_budget(st.budget_ms);
@@ -220,6 +221,7 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, bg: Option<wgpu
     let t = Instant::now();
     let mut renderer = gpu::Renderer::new(&device, &queue, format, model);
     renderer.yaw = yaw;
+    renderer.time = time;
     if let Some(c) = bg {
         renderer.bg = c;
     }
