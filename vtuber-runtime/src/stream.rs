@@ -272,6 +272,14 @@ impl Out {
         self.buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (self.pitch * self.oh) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     }
 
+    /// Cambia el tamaño base del lienzo (OBS recibe el nuevo tamaño en el siguiente frame).
+    pub fn set_base(&mut self, size: (u32, u32)) {
+        if size != self.base {
+            self.base = size;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_upscale(&mut self, on: bool) {
         if on != self.upscale {
             self.upscale = on;
@@ -293,7 +301,7 @@ impl Out {
         self.last = t0;
         let mut enc = device.create_command_encoder(&Default::default());
         let clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
-        r.render_with(queue, &mut enc, &self.tex.create_view(&Default::default()), &self.depth, self.w as f32 / self.h as f32, clear);
+        r.render_with(queue, &mut enc, &self.tex.create_view(&Default::default()), &self.depth, self.w as f32 / self.h as f32, clear, None);
         let out_tex = match &self.up_out {
             Some((t, bg)) => {
                 let view = t.create_view(&Default::default());

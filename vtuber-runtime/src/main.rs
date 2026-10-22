@@ -67,7 +67,7 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime").with_inner_size(winit::dpi::LogicalSize::new(720, 960)).with_transparent(self.bg.is_some_and(|c| c.a == 0.0))).unwrap());
+        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_transparent(self.bg.is_some_and(|c| c.a == 0.0))).unwrap());
         let surface = self.instance.create_surface(window.clone()).unwrap();
         let (device, queue) = pollster::block_on(self.adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let size = window.inner_size();
@@ -149,10 +149,12 @@ impl ApplicationHandler for App {
                 };
                 let view = frame.texture.create_view(&Default::default());
                 let mut enc = g.device.create_command_encoder(&Default::default());
-                g.renderer.render(&g.queue, &mut enc, &view, &g.depth, g.config.width as f32 / g.config.height as f32);
-                let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(g.ui_format), ..Default::default() });
                 let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()), gpu: self.gpu_name.clone(), note: self.webcam_note.clone(), avatar: self.avatar.clone(), mats: std::mem::take(&mut self.orig_mats) };
-                g.ui.draw(&g.window, &g.device, &g.queue, &mut enc, &ui_view, [g.config.width, g.config.height], &mut self.settings, &status);
+                let canvas = g.ui.layout(&g.window, &mut self.settings, &status, [g.config.width, g.config.height]);
+                g.renderer.rect = Some(canvas);
+                g.renderer.render(&g.queue, &mut enc, &view, &g.depth, canvas[2] / canvas[3]);
+                let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(g.ui_format), ..Default::default() });
+                g.ui.paint(&g.device, &g.queue, &mut enc, &ui_view, [g.config.width, g.config.height]);
                 self.orig_mats = status.mats;
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
@@ -225,10 +227,11 @@ impl App {
         self.frame_time = Duration::from_secs_f32(1.0 / st.fps.max(1.0));
         g.renderer.yaw = self.yaw + st.yaw_deg.to_radians();
         g.renderer.time = self.start.elapsed().as_secs_f32();
-        (g.renderer.zoom, g.renderer.lift) = (st.zoom, st.lift);
+        (g.renderer.zoom, g.renderer.lift, g.renderer.pan) = (st.zoom, st.lift, st.pan);
         if let Some(o) = g.stream.as_mut() {
             o.set_budget(st.budget_ms);
             o.set_upscale(st.upscale);
+            o.set_base((st.out_w & !1, st.out_h & !1));
         }
         let time = self.start.elapsed().as_secs_f32();
         g.anim.idle(&self.model, time);
@@ -439,10 +442,12 @@ fn main() {
         println!("emisor de prueba activo");
     }
     let now = Instant::now();
+    if let Some((w, h)) = arg("--stream-size").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
+        (settings.out_w, settings.out_h) = (w, h);
+    }
     let (port, spout) = (arg("--stream").and_then(|v| v.parse().ok()), arg("--spout"));
     let stream_cfg = (port.is_some() || spout.is_some()).then(|| {
-        let size = arg("--stream-size").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((720, 960));
-        (port, spout, size, arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
+        (port, spout, (settings.out_w & !1, settings.out_h & !1), arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
     });
     let avatar = std::path::Path::new(&path).file_name().map_or(String::new(), |f| f.to_string_lossy().into_owned());
     let mut app = App {

@@ -155,6 +155,8 @@ pub struct Renderer {
     pub time: f32, // segundos; anima las UV de los materiales
     pub zoom: f32,
     pub lift: f32, // desplazamiento vertical de la camara, en alturas del avatar
+    pub pan: f32, // desplazamiento horizontal en pantalla, en mitades del ancho del lienzo
+    pub rect: Option<[f32; 4]>, // zona de la ventana (x, y, ancho, alto en px) donde se dibuja la vista previa; None = toda
     pub bg: wgpu::Color, // fondo; alfa 0 = transparente
 }
 
@@ -348,7 +350,7 @@ impl Renderer {
             .collect();
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, mat_ubs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, time: 0.0, zoom: 1.0, lift: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, mat_ubs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, time: 0.0, zoom: 1.0, lift: 0.0, pan: 0.0, rect: None, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
     }
 
     /// Reescribe el uniforme de un material con los cambios que piden las expresiones.
@@ -366,16 +368,16 @@ impl Renderer {
     }
 
     pub fn render(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32) {
-        self.render_with(queue, enc, color, depth, aspect, self.bg);
+        self.render_with(queue, enc, color, depth, aspect, self.bg, self.rect);
     }
 
     // Los globals se escriben con queue.write_buffer: dos renders con distinto aspecto deben ir en submits separados.
-    pub fn render_with(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32, bg: wgpu::Color) {
+    pub fn render_with(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32, bg: wgpu::Color, rect: Option<[f32; 4]>) {
         let fov = 30f32.to_radians();
         let dist = self.height * 0.55 / (fov / 2.0).tan() / self.zoom;
         let center = self.center + glam::Vec3::Y * self.lift * self.height;
         let eye = center + glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(0.0, 0.0, dist);
-        let vp = glam::camera::rh::proj::directx::perspective(fov, aspect, 0.05, 50.0) * glam::camera::rh::view::look_at_mat4(eye, center, glam::Vec3::Y);
+        let vp = glam::Mat4::from_translation(glam::Vec3::new(self.pan, 0.0, 0.0)) * glam::camera::rh::proj::directx::perspective(fov, aspect, 0.05, 50.0) * glam::camera::rh::view::look_at_mat4(eye, center, glam::Vec3::Y);
         let light = (glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(-0.4, 0.6, 0.7)).normalize();
         let mut u = [0f32; 24];
         u[..16].copy_from_slice(&vp.to_cols_array());
@@ -399,6 +401,9 @@ impl Renderer {
             }),
             ..Default::default()
         });
+        if let Some([x, y, w, h]) = rect {
+            pass.set_viewport(x, y, w, h, 0.0, 1.0);
+        }
         pass.set_bind_group(0, &self.frame_bg, &[]);
         pass.set_vertex_buffer(0, self.vbuf.slice(..));
         pass.set_index_buffer(self.ibuf.slice(..), wgpu::IndexFormat::Uint32);
