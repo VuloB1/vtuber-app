@@ -1,0 +1,182 @@
+// Fuente de navegador para OBS: sirve el avatar por HTTP local (solo 127.0.0.1) como JPEG con el color
+// arriba y el alfa abajo; stream.html los recompone con transparencia real. Sin clientes no se renderiza ni codifica nada.
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use crate::gpu::Renderer;
+
+const PAGE: &str = include_str!("stream.html");
+
+struct Hub {
+    latest: Mutex<(u64, Option<Arc<Vec<u8>>>)>,
+    cv: Condvar,
+    clients: AtomicUsize,
+}
+
+struct Guard<'a>(&'a Hub);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.clients.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn handle(mut s: TcpStream, hub: &Hub) -> std::io::Result<()> {
+    let mut req = [0u8; 1024];
+    let n = s.read(&mut req)?;
+    let line = String::from_utf8_lossy(&req[..n]);
+    let path = line.split_whitespace().nth(1).unwrap_or("/");
+    if path != "/frames" {
+        let (code, body) = if path == "/" { ("200 OK", PAGE) } else { ("404 Not Found", "") };
+        return write!(s, "HTTP/1.1 {code}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    }
+    hub.clients.fetch_add(1, Ordering::Relaxed);
+    let _g = Guard(hub);
+    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=f\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
+    let mut seen = 0;
+    loop {
+        let jpg = {
+            let mut l = hub.latest.lock().unwrap();
+            while l.0 == seen {
+                l = hub.cv.wait(l).unwrap();
+            }
+            seen = l.0;
+            l.1.clone().unwrap()
+        };
+        write!(s, "--f\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", jpg.len())?;
+        s.write_all(&jpg)?;
+        s.write_all(b"\r\n")?;
+    }
+}
+
+/// Lado GPU: render fuera de pantalla con fondo transparente, lectura a CPU y envio al hilo que codifica.
+pub struct Out {
+    hub: Arc<Hub>,
+    tex: wgpu::Texture,
+    depth: wgpu::TextureView,
+    buf: wgpu::Buffer,
+    w: u32,
+    h: u32,
+    pitch: u32,
+    every: Duration,
+    last: Instant,
+    tx: mpsc::SyncSender<Vec<u8>>,
+}
+
+impl Out {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (w, h): (u32, u32), fps: f64, port: u16) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let hub = Arc::new(Hub { latest: Mutex::new((0, None)), cv: Condvar::new(), clients: AtomicUsize::new(0) });
+        let h2 = hub.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().flatten() {
+                let hub = h2.clone();
+                std::thread::spawn(move || {
+                    let _ = handle(conn, &hub);
+                });
+            }
+        });
+        let bgra = matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let h3 = hub.clone();
+        std::thread::spawn(move || {
+            for raw in rx {
+                let jpg = Arc::new(encode(&raw, w, h, bgra));
+                let mut l = h3.latest.lock().unwrap();
+                *l = (l.0 + 1, Some(jpg));
+                drop(l);
+                h3.cv.notify_all();
+            }
+        });
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (pitch * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        Ok(Self { hub, tex, depth: crate::gpu::depth_view(device, w, h), buf, w, h, pitch, every: Duration::from_secs_f64(1.0 / fps), last: Instant::now(), tx })
+    }
+
+    /// Hay alguien mirando y toca un frame nuevo.
+    pub fn wanted(&self) -> bool {
+        self.hub.clients.load(Ordering::Relaxed) > 0 && self.last.elapsed() >= self.every
+    }
+
+    // shortcut: espera a la GPU en cada captura (poll bloqueante); si molesta con un juego, pasar a doble buffer y leer el frame anterior.
+    pub fn capture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, r: &Renderer) {
+        self.last = Instant::now();
+        let mut enc = device.create_command_encoder(&Default::default());
+        let clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
+        r.render_with(queue, &mut enc, &self.tex.create_view(&Default::default()), &self.depth, self.w as f32 / self.h as f32, clear);
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &self.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &self.buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.pitch), rows_per_image: Some(self.h) } },
+            wgpu::Extent3d { width: self.w, height: self.h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        self.buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let mut raw = Vec::with_capacity((self.w * self.h * 4) as usize);
+        {
+            let data = self.buf.slice(..).get_mapped_range().unwrap();
+            for row in data.chunks(self.pitch as usize) {
+                raw.extend_from_slice(&row[..(self.w * 4) as usize]);
+            }
+        }
+        self.buf.unmap();
+        let _ = self.tx.try_send(raw); // si el codificador va atrasado se descarta el frame
+    }
+}
+
+/// RGBA(o BGRA) -> JPEG de w x 2h: color arriba, alfa en gris abajo.
+fn encode(raw: &[u8], w: u32, h: u32, bgra: bool) -> Vec<u8> {
+    let n = (w * h) as usize;
+    let mut rgb = vec![0u8; n * 6];
+    for (i, p) in raw.chunks_exact(4).enumerate() {
+        let (r, b) = if bgra { (p[2], p[0]) } else { (p[0], p[2]) };
+        rgb[i * 3..i * 3 + 3].copy_from_slice(&[r, p[1], b]);
+        rgb[(n + i) * 3..(n + i) * 3 + 3].copy_from_slice(&[p[3]; 3]);
+    }
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, 88).encode(&rgb, w as u16, (h * 2) as u16, jpeg_encoder::ColorType::Rgb).unwrap();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn apila_color_y_alfa() {
+        let raw = [10, 20, 30, 255, 10, 20, 30, 0]; // 2x1: opaco y transparente, RGBA
+        let jpg = super::encode(&raw, 2, 1, false);
+        let im = image::load_from_memory(&jpg).unwrap().to_rgb8();
+        assert_eq!(im.dimensions(), (2, 2));
+        assert!(im.get_pixel(0, 1)[0] > 200 && im.get_pixel(1, 1)[0] < 60, "alfa abajo");
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    #[test]
+    #[ignore]
+    fn tiempo_de_codificar() {
+        let raw: Vec<u8> = (0..720 * 960 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            super::encode(&raw, 720, 960, true);
+        }
+        println!("encode: {:?} por frame", t.elapsed() / 10);
+    }
+}

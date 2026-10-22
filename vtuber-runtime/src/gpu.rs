@@ -285,6 +285,11 @@ impl Renderer {
     }
 
     pub fn render(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32) {
+        self.render_with(queue, enc, color, depth, aspect, self.bg);
+    }
+
+    // Los globals se escriben con queue.write_buffer: dos renders con distinto aspecto deben ir en submits separados.
+    pub fn render_with(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32, bg: wgpu::Color) {
         let fov = 30f32.to_radians();
         let dist = self.height * 0.55 / (fov / 2.0).tan();
         let eye = self.center + glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(0.0, 0.0, dist);
@@ -302,7 +307,7 @@ impl Renderer {
                 view: color,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.bg), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(bg), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,

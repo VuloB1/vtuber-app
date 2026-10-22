@@ -1,8 +1,9 @@
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--stream-size WxH] [--stream-fps N]
 mod anim;
 mod gpu;
 mod model;
 mod spring;
+mod stream;
 mod tracking;
 mod vrm;
 use std::sync::Arc;
@@ -24,9 +25,11 @@ struct Gfx {
     depth: wgpu::TextureView,
     renderer: gpu::Renderer,
     anim: anim::Animator,
+    stream: Option<stream::Out>,
 }
 
 struct App {
+    stream_cfg: Option<(u16, (u32, u32), f64)>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     model: model::Model,
@@ -73,7 +76,17 @@ impl ApplicationHandler for App {
         let depth = gpu::depth_view(&device, config.width, config.height);
         println!("  total subida: {:?}", t.elapsed());
         let anim = anim::Animator::new(&self.model);
-        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim });
+        let stream = self.stream_cfg.and_then(|(port, size, fps)| match stream::Out::new(&device, config.format, size, fps, port) {
+            Ok(o) => {
+                println!("fuente de navegador para OBS: http://127.0.0.1:{port}/ ({}x{} a {fps} fps, solo trabaja con alguien conectado)", size.0, size.1);
+                Some(o)
+            }
+            Err(e) => {
+                println!("no se pudo abrir el puerto {port} del stream: {e}");
+                None
+            }
+        });
+        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim, stream });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -123,6 +136,9 @@ impl ApplicationHandler for App {
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
+                if let Some(o) = g.stream.as_mut().filter(|o| o.wanted()) {
+                    o.capture(&g.device, &g.queue, &g.renderer);
+                }
                 self.busy += t0.elapsed();
                 self.frames += 1;
                 if self.stat_start.elapsed() >= Duration::from_secs(2) {
@@ -270,7 +286,12 @@ fn main() {
         println!("emisor de prueba activo");
     }
     let now = Instant::now();
+    let stream_cfg = arg("--stream").and_then(|v| v.parse().ok()).map(|port| {
+        let size = arg("--stream-size").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((720, 960));
+        (port, size, arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
+    });
     let mut app = App {
+        stream_cfg,
         instance,
         adapter,
         model,
