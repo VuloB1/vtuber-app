@@ -1,4 +1,4 @@
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb]
 mod anim;
 mod gpu;
 mod model;
@@ -31,6 +31,7 @@ struct App {
     adapter: wgpu::Adapter,
     model: model::Model,
     yaw: f32,
+    bg: Option<wgpu::Color>,
     start: Instant,
     track: Option<tracking::Shared>,
     connected: bool,
@@ -44,17 +45,31 @@ struct App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime").with_inner_size(winit::dpi::LogicalSize::new(720, 960))).unwrap());
+        let window = Arc::new(el.create_window(Window::default_attributes().with_title("vtuber-runtime").with_inner_size(winit::dpi::LogicalSize::new(720, 960)).with_transparent(self.bg.is_some_and(|c| c.a == 0.0))).unwrap());
         let surface = self.instance.create_surface(window.clone()).unwrap();
         let (device, queue) = pollster::block_on(self.adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let size = window.inner_size();
         let mut config = surface.get_default_config(&self.adapter, size.width.max(1), size.height.max(1)).unwrap();
         config.present_mode = wgpu::PresentMode::Fifo;
+        let mut renderer_bg = self.bg;
+        if self.bg.is_some_and(|c| c.a == 0.0) {
+            let modes = surface.get_capabilities(&self.adapter).alpha_modes;
+            println!("modos de alfa de la ventana: {modes:?}");
+            if modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
+                config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+            } else {
+                println!("la ventana no admite transparencia en este driver: uso fondo verde para croma en OBS");
+                renderer_bg = gpu::parse_bg("green");
+            }
+        }
         surface.configure(&device, &config);
         println!("subida a GPU:");
         let t = Instant::now();
         let mut renderer = gpu::Renderer::new(&device, &queue, config.format, &self.model);
         renderer.yaw = self.yaw;
+        if let Some(c) = renderer_bg {
+            renderer.bg = c;
+        }
         let depth = gpu::depth_view(&device, config.width, config.height);
         println!("  total subida: {:?}", t.elapsed());
         let anim = anim::Animator::new(&self.model);
@@ -136,7 +151,7 @@ impl ApplicationHandler for App {
 }
 
 /// Dibuja un frame fuera de pantalla y lo guarda como PNG (verificacion visual y futuras pruebas de imagen).
-fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, packet: Option<String>, out: &str) {
+fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, bg: Option<wgpu::Color>, time: f32, packet: Option<String>, out: &str) {
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
     let (w, h) = (768u32, 1024u32);
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -144,6 +159,9 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, time: f32, pack
     let t = Instant::now();
     let mut renderer = gpu::Renderer::new(&device, &queue, format, model);
     renderer.yaw = yaw;
+    if let Some(c) = bg {
+        renderer.bg = c;
+    }
     println!("  total subida: {:?}", t.elapsed());
 
     let mut anim = anim::Animator::new(model);
@@ -229,11 +247,12 @@ fn main() {
     let t = Instant::now();
     let model = model::load(&path);
     println!("  total carga CPU: {:?}", t.elapsed());
+    let bg = arg("--bg").map(|v| gpu::parse_bg(&v).expect("--bg: transparent, green, magenta, blue o #rrggbb"));
     let yaw = model.front_yaw + arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
 
     if let Some(out) = arg("--shot") {
         let t = arg("--t").and_then(|v| v.parse().ok()).unwrap_or(0.0);
-        return shot(&adapter, &model, yaw, t, arg("--packet"), &out);
+        return shot(&adapter, &model, yaw, bg, t, arg("--packet"), &out);
     }
     let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(49983);
     let track = match tracking::spawn(port, arg("--phone")) {
@@ -256,6 +275,7 @@ fn main() {
         adapter,
         model,
         yaw,
+        bg,
         start: now,
         track,
         connected: false,

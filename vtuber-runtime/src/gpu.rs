@@ -88,6 +88,7 @@ pub struct Renderer {
     center: glam::Vec3,
     height: f32,
     pub yaw: f32,
+    pub bg: wgpu::Color, // fondo; alfa 0 = transparente
 }
 
 impl Renderer {
@@ -271,7 +272,7 @@ impl Renderer {
             .collect();
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0 }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
     }
 
     pub fn set_joints(&self, queue: &wgpu::Queue, mats: &[glam::Mat4]) {
@@ -301,7 +302,7 @@ impl Renderer {
                 view: color,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 }), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.bg), store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: depth,
@@ -370,4 +371,31 @@ fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, mips
         );
     }
     tex
+}
+
+/// Fondo para OBS: "transparent", "green"/"magenta"/"blue" (croma) o "#rrggbb" (sRGB; la superficie es sRGB, el clear va en lineal).
+pub fn parse_bg(s: &str) -> Option<wgpu::Color> {
+    let (r, g, b, a) = match s {
+        "transparent" => (0, 0, 0, 0.0),
+        "green" => (0, 255, 0, 1.0),
+        "magenta" => (255, 0, 255, 1.0),
+        "blue" => (0, 0, 255, 1.0),
+        h => {
+            let v = u32::from_str_radix(h.strip_prefix('#')?, 16).ok().filter(|_| h.len() == 7)?;
+            ((v >> 16) as u8, (v >> 8) as u8, v as u8, 1.0)
+        }
+    };
+    let lin = |c: u8| (c as f64 / 255.0).powf(2.2);
+    Some(wgpu::Color { r: lin(r), g: lin(g), b: lin(b), a })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fondo() {
+        assert_eq!(parse_bg("green").unwrap().g, 1.0);
+        assert_eq!(parse_bg("transparent").unwrap().a, 0.0);
+        assert!(parse_bg("#102030").is_some() && parse_bg("#12").is_none() && parse_bg("rojo").is_none());
+    }
 }
