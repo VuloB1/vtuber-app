@@ -107,6 +107,8 @@ impl Animator {
         self.set_bone(m, "leftUpperArm", Quat::from_rotation_z(1.2), 1.0);
         self.set_bone(m, "rightUpperArm", Quat::from_rotation_z(-1.2), 1.0);
         self.set_bone(m, "spine", Quat::from_rotation_x((t * 1.5).sin() * 0.02), 1.0);
+        // balanceo lento de caderas: sin el no hay impulso para la cola ni el pelo largo
+        self.set_bone(m, "hips", Quat::from_rotation_y((t * 1.2).sin() * 0.12) * Quat::from_rotation_z((t * 0.9).sin() * 0.05), 1.0);
     }
 
     /// Cara de prueba cuando no llega tracking.
