@@ -63,22 +63,30 @@ pub struct Out {
     every: Duration,
     last: Instant,
     tx: mpsc::SyncSender<Vec<u8>>,
+    spout: Option<crate::spout::Sender>,
 }
 
 impl Out {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (w, h): (u32, u32), fps: f64, port: u16) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", port))?;
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (w, h): (u32, u32), fps: f64, port: Option<u16>, spout: Option<&str>) -> std::io::Result<Self> {
+        let listener = port.map(|p| TcpListener::bind(("127.0.0.1", p))).transpose()?;
         let hub = Arc::new(Hub { latest: Mutex::new((0, None)), cv: Condvar::new(), clients: AtomicUsize::new(0) });
         let h2 = hub.clone();
-        std::thread::spawn(move || {
-            for conn in listener.incoming().flatten() {
-                let hub = h2.clone();
-                std::thread::spawn(move || {
-                    let _ = handle(conn, &hub);
-                });
-            }
-        });
+        if let Some(listener) = listener {
+            std::thread::spawn(move || {
+                for conn in listener.incoming().flatten() {
+                    let hub = h2.clone();
+                    std::thread::spawn(move || {
+                        let _ = handle(conn, &hub);
+                    });
+                }
+            });
+        }
         let bgra = matches!(format, wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm);
+        let spout = spout.and_then(|n| {
+            let s = crate::spout::Sender::new(n, !bgra);
+            println!("{}", if s.is_some() { format!("emisor Spout '{n}' activo") } else { "no se pudo abrir el emisor Spout".into() });
+            s
+        });
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
         let h3 = hub.clone();
         std::thread::spawn(move || {
@@ -107,12 +115,12 @@ impl Out {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        Ok(Self { hub, tex, depth: crate::gpu::depth_view(device, w, h), buf, w, h, pitch, every: Duration::from_secs_f64(1.0 / fps), last: Instant::now(), tx })
+        Ok(Self { hub, tex, depth: crate::gpu::depth_view(device, w, h), buf, w, h, pitch, every: Duration::from_secs_f64(1.0 / fps), last: Instant::now(), tx, spout })
     }
 
     /// Hay alguien mirando y toca un frame nuevo.
     pub fn wanted(&self) -> bool {
-        self.hub.clients.load(Ordering::Relaxed) > 0 && self.last.elapsed() >= self.every
+        (self.spout.is_some() || self.hub.clients.load(Ordering::Relaxed) > 0) && self.last.elapsed() >= self.every
     }
 
     // shortcut: espera a la GPU en cada captura (poll bloqueante); si molesta con un juego, pasar a doble buffer y leer el frame anterior.
@@ -137,7 +145,12 @@ impl Out {
             }
         }
         self.buf.unmap();
-        let _ = self.tx.try_send(raw); // si el codificador va atrasado se descarta el frame
+        if let Some(sp) = self.spout.as_mut() {
+            sp.send(&raw, self.w, self.h);
+        }
+        if self.hub.clients.load(Ordering::Relaxed) > 0 {
+            let _ = self.tx.try_send(raw); // si el codificador va atrasado se descarta el frame
+        }
     }
 }
 

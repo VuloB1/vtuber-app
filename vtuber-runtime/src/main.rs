@@ -1,7 +1,8 @@
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--stream-size WxH] [--stream-fps N]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--spout nombre] [--stream-size WxH] [--stream-fps N]
 mod anim;
 mod gpu;
 mod model;
+mod spout;
 mod spring;
 mod stream;
 mod tracking;
@@ -29,7 +30,7 @@ struct Gfx {
 }
 
 struct App {
-    stream_cfg: Option<(u16, (u32, u32), f64)>,
+    stream_cfg: Option<(Option<u16>, Option<String>, (u32, u32), f64)>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     model: model::Model,
@@ -76,13 +77,15 @@ impl ApplicationHandler for App {
         let depth = gpu::depth_view(&device, config.width, config.height);
         println!("  total subida: {:?}", t.elapsed());
         let anim = anim::Animator::new(&self.model);
-        let stream = self.stream_cfg.and_then(|(port, size, fps)| match stream::Out::new(&device, config.format, size, fps, port) {
+        let stream = self.stream_cfg.as_ref().and_then(|(port, spout, size, fps)| match stream::Out::new(&device, config.format, *size, *fps, *port, spout.as_deref()) {
             Ok(o) => {
-                println!("fuente de navegador para OBS: http://127.0.0.1:{port}/ ({}x{} a {fps} fps, solo trabaja con alguien conectado)", size.0, size.1);
+                if let Some(p) = port {
+                    println!("fuente de navegador para OBS: http://127.0.0.1:{p}/ ({}x{} a {fps} fps, solo trabaja con alguien conectado)", size.0, size.1);
+                }
                 Some(o)
             }
             Err(e) => {
-                println!("no se pudo abrir el puerto {port} del stream: {e}");
+                println!("no se pudo abrir el puerto del stream: {e}");
                 None
             }
         });
@@ -286,9 +289,10 @@ fn main() {
         println!("emisor de prueba activo");
     }
     let now = Instant::now();
-    let stream_cfg = arg("--stream").and_then(|v| v.parse().ok()).map(|port| {
+    let (port, spout) = (arg("--stream").and_then(|v| v.parse().ok()), arg("--spout"));
+    let stream_cfg = (port.is_some() || spout.is_some()).then(|| {
         let size = arg("--stream-size").and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))).unwrap_or((720, 960));
-        (port, size, arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
+        (port, spout, size, arg("--stream-fps").and_then(|v| v.parse().ok()).unwrap_or(30.0))
     });
     let mut app = App {
         stream_cfg,
