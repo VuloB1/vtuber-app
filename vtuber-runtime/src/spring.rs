@@ -95,7 +95,6 @@ impl Springs {
     }
 
     /// VRMC_springBone (VRM 1.0): cadenas de joints; cada joint se mueve hacia el siguiente de la lista.
-    // shortcut: el ultimo joint de cada cadena solo sirve de punta, no se simula.
     pub fn new_vrm1(rig: &Rig, sb: &serde_json::Value) -> Self {
         let f = |v: &serde_json::Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
         let v3 = |v: &serde_json::Value, d: Vec3| v.as_array().filter(|a| a.len() >= 3).map_or(d, |a| Vec3::new(f(&a[0], 0.0), f(&a[1], 0.0), f(&a[2], 0.0)));
@@ -121,12 +120,10 @@ impl Springs {
         for spring in sb["springs"].as_array().into_iter().flatten() {
             let colliders: Vec<Col> = spring["colliderGroups"].as_array().into_iter().flatten().filter_map(|i| cgroups.get(i.as_u64()? as usize)).flatten().cloned().collect();
             let joints: Vec<&serde_json::Value> = spring["joints"].as_array().into_iter().flatten().collect();
-            for pair in joints.windows(2) {
-                let (Some(a), Some(b)) = (pair[0]["node"].as_u64().map(|n| n as usize), pair[1]["node"].as_u64().map(|n| n as usize)) else { continue };
-                if a >= rig.nodes.len() || b >= rig.nodes.len() {
-                    continue;
-                }
-                let j = pair[0];
+            for (k, &j) in joints.iter().enumerate() {
+                let Some(a) = j["node"].as_u64().map(|n| n as usize).filter(|&a| a < rig.nodes.len()) else { continue };
+                // la punta es el siguiente joint; el ultimo usa una punta virtual de 7 cm (como el resto de implementaciones)
+                let next = joints.get(k + 1).and_then(|n| n["node"].as_u64()).map(|n| n as usize).filter(|&b| b < rig.nodes.len());
                 groups.push(Group {
                     stiffness: f(&j["stiffness"], 1.0),
                     gravity: v3(&j["gravityDir"], Vec3::NEG_Y).normalize_or_zero() * f(&j["gravityPower"], 0.0),
@@ -135,7 +132,7 @@ impl Springs {
                     colliders: colliders.clone(),
                     center: spring["center"].as_u64().filter(|&c| (c as usize) < rig.nodes.len()).map(|c| c as usize),
                 });
-                let axis = rest[a].inverse().transform_point3(rest[b].w_axis.truncate());
+                let axis = next.map_or_else(|| rig.nodes[a].t.normalize_or(Vec3::NEG_Y) * 0.07, |b| rest[a].inverse().transform_point3(rest[b].w_axis.truncate()));
                 bones.push(Bone { node: a, group: groups.len() - 1, axis, len: 0.0, cur: Vec3::ZERO, prev: Vec3::ZERO });
             }
         }
@@ -152,7 +149,7 @@ impl Springs {
     }
 
     /// Simula un frame y deja la rotacion resultante de cada hueso en `pose`.
-    // shortcut: ignora la escala de los nodos; los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
+    // shortcut: escala no uniforme en los padres de un hueso spring (la rotacion se extrae de la matriz); los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
     pub fn update(&mut self, rig: &Rig, pose: &mut [Quat], dt: f32) {
         if self.bones.is_empty() {
             return;
@@ -180,7 +177,8 @@ impl Springs {
             let head = head_m.w_axis.truncate();
             let (_, prot, _) = parent.to_scale_rotation_translation();
             let rest_rot = prot * n.r; // UniVRM usa la rotacion de reposo, no la animada
-            let rest_dir = (rest_rot * b.axis).normalize_or(Vec3::NEG_Y);
+            let rest_m = parent * Mat4::from_scale_rotation_translation(n.s, n.r, n.t);
+            let rest_dir = rest_m.transform_vector3(b.axis).normalize_or(Vec3::NEG_Y);
             if !self.ready {
                 b.len = head_m.transform_vector3(b.axis).length();
                 b.cur = head + head_m.transform_vector3(b.axis);

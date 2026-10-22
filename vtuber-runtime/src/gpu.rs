@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 const SHADER: &str = r#"
 struct Globals { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
 // params: cutoff, modo alfa, tiene_textura, tiene_textura_sombra; toon: shift, toony, ancho contorno, modo contorno; rim: rgb, potencia; misc: rim_lift, tiene_normal, escala_normal
-// uv0/uv1: transformacion afin de UV; mc: factor matcap, tiene_matcap; anim: scroll x, y, giro, tiene_textura_rim
+// uv0/uv1: transformacion afin de UV (uv1.w: tiene_mascara_anim); mc: factor matcap, tiene_matcap; anim: scroll x, y, giro, tiene_textura_rim; misc.w: rim_mix
 struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f32>, ocol: vec4<f32>, emi: vec4<f32>, rim: vec4<f32>, misc: vec4<f32>, uv0: vec4<f32>, uv1: vec4<f32>, mc: vec4<f32>, anim: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
@@ -18,6 +18,7 @@ struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f3
 @group(1) @binding(4) var norm_tex: texture_2d<f32>;
 @group(1) @binding(5) var matcap_tex: texture_2d<f32>;
 @group(1) @binding(6) var rim_tex: texture_2d<f32>;
+@group(1) @binding(7) var mask_tex: texture_2d<f32>;
 
 struct VIn {
     @location(0) pos: vec3<f32>, @location(1) nor: vec3<f32>, @location(2) uv: vec2<f32>,
@@ -50,7 +51,9 @@ fn skinned(v: VIn, outline: bool) -> VOut {
 // UV del material: transformacion de textura y luego animacion (scroll y giro)
 fn tuv(uv: vec2<f32>) -> vec2<f32> {
     var p = vec2<f32>(dot(m.uv0.xy, uv) + m.uv0.z, dot(m.uv1.xy, uv) + m.uv1.z);
-    let t = g.light.w;
+    var k = 1.0;
+    if (m.uv1.w > 0.5) { k = textureSample(mask_tex, samp, p).b; }
+    let t = g.light.w * k;
     p = p + m.anim.xy * t;
     if (m.anim.z != 0.0) {
         let a = m.anim.z * t * 6.2831853;
@@ -108,13 +111,14 @@ fn tuv(uv: vec2<f32>) -> vec2<f32> {
     if (m.params.w > 0.5) { shade = m.shade.rgb * textureSample(shade_tex, samp, uv).rgb; }
     var rgb = mix(shade, m.base.rgb * t.rgb, lit);
     let v = normalize(g.eye.xyz - i.wpos);
-    rgb = rgb + pow(clamp(1.0 - dot(n, v) + m.misc.x, 0.0, 1.0), m.rim.w) * rim_c + m.emi.rgb;
+    let rmix = mix(1.0, lit, m.misc.w);
+    rgb = rgb + pow(clamp(1.0 - dot(n, v) + m.misc.x, 0.0, 1.0), m.rim.w) * rim_c * rmix + m.emi.rgb;
     if (m.mc.w > 0.5) {
         // matcap como MToon: ejes horizontal y vertical respecto a la vista; v invertida porque la textura va de arriba abajo
         let wx = normalize(vec3<f32>(v.z, 0.0, -v.x));
         let wy = cross(v, wx);
         let muv = vec2<f32>(0.5) + 0.5 * vec2<f32>(dot(wx, n), -dot(wy, n));
-        rgb = rgb + textureSample(matcap_tex, samp, muv).rgb * m.mc.rgb;
+        rgb = rgb + textureSample(matcap_tex, samp, muv).rgb * m.mc.rgb * rmix;
     }
     return vec4<f32>(rgb, select(1.0, a, m.params.y > 1.5));
 }
@@ -220,6 +224,7 @@ impl Renderer {
                 bgl(4, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
                 bgl(5, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
                 bgl(6, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
+                bgl(7, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -252,6 +257,7 @@ impl Renderer {
                 let normal_view = mat.normal_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 let matcap_view = mat.matcap_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 let rim_view = mat.rim_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
+                let mask_view = mat.uv_mask_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &mat_layout,
@@ -263,6 +269,7 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&normal_view) },
                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&matcap_view) },
                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&rim_view) },
+                        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&mask_view) },
                     ],
                 })
             })
@@ -443,9 +450,9 @@ fn mat_uniform(mat: &Material, d: &MatDelta) -> [f32; 48] {
         [o[0], o[1], o[2], 1.0],
         [e[0], e[1], e[2], 0.0],
         [rm[0], rm[1], rm[2], mat.rim_power],
-        [mat.rim_lift, mat.normal_image.is_some() as u32 as f32, mat.normal_scale, 0.0],
+        [mat.rim_lift, mat.normal_image.is_some() as u32 as f32, mat.normal_scale, mat.rim_mix],
         [c * uv[2], sn * uv[3], uv[0], 0.0], // u' = cos*sx*u + sin*sy*v + ox
-        [-sn * uv[2], c * uv[3], uv[1], 0.0], // v' = -sin*sx*u + cos*sy*v + oy
+        [-sn * uv[2], c * uv[3], uv[1], mat.uv_mask_image.is_some() as u32 as f32], // v' = -sin*sx*u + cos*sy*v + oy
         [mc[0], mc[1], mc[2], mat.matcap_image.is_some() as u32 as f32],
         [mat.uv_anim[0], mat.uv_anim[1], mat.uv_anim[2], mat.rim_image.is_some() as u32 as f32],
     ]
@@ -513,6 +520,10 @@ mod tests {
         assert_eq!(&u[32..35], &[2.0, 0.0, 1.0]); // u' = 2u + 1.0 (offset 0.5 + delta 0.5)
         assert_eq!(&u[36..39], &[0.0, 3.0, 0.25]); // v' = 3v + 0.25
         assert!((u[24] - 0.3).abs() < 1e-6); // rim base + delta
+        m.rim_mix = 0.5;
+        m.uv_mask_image = Some(0);
+        let u = mat_uniform(&m, &d);
+        assert_eq!((u[31], u[39]), (0.5, 1.0)); // rim_mix y flag de mascara
     }
 
     #[test]

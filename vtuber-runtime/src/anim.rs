@@ -85,6 +85,8 @@ impl Animator {
                     Kind::Rim => (&mut d.rim, &mat.rim),
                     Kind::Outline => (&mut d.outline, &mat.outline_color),
                     Kind::Uv => (&mut d.uv, &mat.uv),
+                    Kind::UvScale => (&mut d.uv[2..], &mat.uv[2..]),
+                    Kind::UvOffset => (&mut d.uv[..2], &mat.uv[..2]),
                 };
                 for k in 0..slot.len() {
                     slot[k] += w * (t[k] - from[k]);

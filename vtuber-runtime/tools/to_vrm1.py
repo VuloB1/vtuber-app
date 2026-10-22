@@ -106,6 +106,17 @@ for i, m in enumerate(j['materials']):
         mt['parametricRimColorFactor'] = v['_RimColor'][:3]
     mt['parametricRimFresnelPowerFactor'] = f.get('_RimFresnelPower', 1.0)
     mt['parametricRimLiftFactor'] = f.get('_RimLift', 0.0)
+    mt['rimLightingMixFactor'] = f.get('_RimLightingMix', 0.0)
+    if '_SphereAdd' in t:
+        mt['matcapTexture'] = {'index': t['_SphereAdd']}
+        mt['matcapFactor'] = [1.0, 1.0, 1.0]
+    if '_RimTexture' in t:
+        mt['rimMultiplyTexture'] = {'index': t['_RimTexture']}
+    if '_UvAnimMaskTexture' in t:
+        mt['uvAnimationMaskTexture'] = {'index': t['_UvAnimMaskTexture']}
+    mt['uvAnimationScrollXSpeedFactor'] = f.get('_UvAnimScrollX', 0.0)
+    mt['uvAnimationScrollYSpeedFactor'] = f.get('_UvAnimScrollY', 0.0)
+    mt['uvAnimationRotationSpeedFactor'] = f.get('_UvAnimRotation', 0.0)
     m.setdefault('extensions', {})['VRMC_materials_mtoon'] = mt
     if '_EmissionColor' in v:
         m['emissiveFactor'] = v['_EmissionColor'][:3]

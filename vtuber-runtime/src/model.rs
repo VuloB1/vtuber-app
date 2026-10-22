@@ -39,6 +39,8 @@ pub enum Kind {
     Rim,
     Outline,
     Uv, // target = [offset x, offset y, escala x, escala y]
+    UvScale,  // target = [escala x, escala y]
+    UvOffset, // target = [offset x, offset y]
 }
 
 pub struct MatBind {
@@ -134,6 +136,8 @@ pub struct Material {
     pub uv: [f32; 4], // offset xy, escala xy (KHR_texture_transform / _MainTex)
     pub uv_rot: f32,
     pub uv_anim: [f32; 3], // velocidad de scroll x, y y de giro (vueltas/s)
+    pub uv_mask_image: Option<usize>, // el canal B limita donde actua la animacion de UV
+    pub rim_mix: f32, // 0 = rim y matcap sin afectar por la luz, 1 = multiplicados por ella
 }
 
 impl Material {
@@ -164,6 +168,8 @@ impl Material {
             uv: [0.0, 0.0, 1.0, 1.0],
             uv_rot: 0.0,
             uv_anim: [0.0; 3],
+            uv_mask_image: None,
+            rim_mix: 0.0,
         }
     }
 }
@@ -320,7 +326,6 @@ fn expressions1(e: &serde_json::Value, mesh_of: impl Fn(usize) -> Option<usize>)
 }
 
 /// Material VRMC_materials_mtoon (VRM 1.0). El contorno viene en metros; Material lo guarda en cm.
-// shortcut: sin uvAnimationMaskTexture (la animacion de UV afecta a toda la textura) y el matcap no mezcla con la iluminacion (rimLightingMixFactor).
 fn mtoon1(mt: &serde_json::Value, g: &gltf::Gltf, m: gltf::Material, raw: &serde_json::Value, base: [f32; 4], image: Option<usize>) -> Material {
     let f = |k: &str, d: f32| mt[k].as_f64().map_or(d, |x| x as f32);
     let v3 = |k: &str, d: [f32; 3]| mt[k].as_array().filter(|a| a.len() >= 3).map_or(d, |a| [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(0.0) as f32));
@@ -352,6 +357,8 @@ fn mtoon1(mt: &serde_json::Value, g: &gltf::Gltf, m: gltf::Material, raw: &serde
     mat.rim_power = f("parametricRimFresnelPowerFactor", 5.0);
     mat.rim_lift = f("parametricRimLiftFactor", 0.0);
     mat.rim_image = img("rimMultiplyTexture");
+    mat.rim_mix = f("rimLightingMixFactor", 1.0);
+    mat.uv_mask_image = img("uvAnimationMaskTexture");
     mat.matcap_image = img("matcapTexture");
     mat.matcap = if mat.matcap_image.is_some() { v3("matcapFactor", [1.0; 3]) } else { [0.0; 3] };
     mat.normal_image = normal.as_ref().and_then(|n| g.document.textures().nth(n.texture().index())).map(|t| t.source().index());
@@ -442,6 +449,8 @@ pub fn load(path: &str, max_tex: u32) -> Model {
             mat.rim_power = fl("_RimFresnelPower", 1.0);
             mat.rim_lift = fl("_RimLift", 0.0);
             mat.rim_image = tex("_RimTexture");
+            mat.rim_mix = fl("_RimLightingMix", 0.0);
+            mat.uv_mask_image = tex("_UvAnimMaskTexture");
             mat.matcap_image = tex("_SphereAdd");
             mat.matcap = if mat.matcap_image.is_some() { [1.0; 3] } else { [0.0; 3] };
             mat.image = pbr.base_color_texture().map(|t| t.texture().source().index());
@@ -545,17 +554,21 @@ pub fn load(path: &str, max_tex: u32) -> Model {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter_map(|b| {
-                                let kind = match b["propertyName"].as_str()? {
-                                    "_Color" => Kind::Color,
-                                    "_EmissionColor" => Kind::Emission,
-                                    "_ShadeColor" => Kind::Shade,
-                                    "_RimColor" => Kind::Rim,
-                                    "_OutlineColor" => Kind::Outline,
-                                    _ => return None, // shortcut: sin _MainTex_ST en 0.x (su orden de componentes no esta contrastado)
+                            .flat_map(|b| {
+                                let material = b["materialName"].as_str().and_then(|n| mats.iter().position(|m| m.name == n));
+                                let t = f4(&b["targetValue"], [0.0; 4]);
+                                let binds: Vec<(Kind, [f32; 4])> = match b["propertyName"].as_str() {
+                                    Some("_Color") => vec![(Kind::Color, t)],
+                                    Some("_EmissionColor") => vec![(Kind::Emission, t)],
+                                    Some("_ShadeColor") => vec![(Kind::Shade, t)],
+                                    Some("_RimColor") => vec![(Kind::Rim, t)],
+                                    Some("_OutlineColor") => vec![(Kind::Outline, t)],
+                                    Some("_MainTex_ST") => vec![(Kind::UvScale, t), (Kind::UvOffset, [t[2], t[3], 0.0, 0.0])], // convencion ST de Unity: xy escala, zw offset
+                                    Some("_MainTex_ST_S") => vec![(Kind::UvScale, t)],
+                                    Some("_MainTex_ST_T") => vec![(Kind::UvOffset, t)],
+                                    _ => vec![],
                                 };
-                                let name = b["materialName"].as_str()?;
-                                Some(MatBind { material: mats.iter().position(|m| m.name == name)?, kind, target: f4(&b["targetValue"], [0.0; 4]) })
+                                binds.into_iter().filter_map(move |(kind, target)| Some(MatBind { material: material?, kind, target })).collect::<Vec<_>>()
                             })
                             .collect(),
                         name: e["name"].as_str().unwrap_or("").to_string(),
