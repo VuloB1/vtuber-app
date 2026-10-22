@@ -16,6 +16,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--cam", type=int, default=0)
 ap.add_argument("--port", type=int, default=49983)
 ap.add_argument("--preview", action="store_true", help="muestra la camara (cuesta CPU)")
+ap.add_argument("--no-swap", action="store_true", help="no cruzar izquierda/derecha (MediaPipe nombra los lados por la imagen, ARKit por la persona)")
 args = ap.parse_args()
 
 landmarker = vision.FaceLandmarker.create_from_options(
@@ -39,8 +40,10 @@ dest = ("127.0.0.1", args.port)
 
 
 def ios_name(n: str) -> str:
-    # MediaPipe: eyeBlinkLeft -> iFacialMocap: eyeBlink_L
-    return n[:-4] + "_L" if n.endswith("Left") else n[:-5] + "_R" if n.endswith("Right") else n
+    # MediaPipe: eyeBlinkLeft -> iFacialMocap: eyeBlink_L. MediaPipe llama "Left" al lado izquierdo de la imagen
+    # (el derecho de la persona), asi que se cruzan para que el avatar haga de espejo.
+    left, right = ("_R", "_L") if not args.no_swap else ("_L", "_R")
+    return n[:-4] + left if n.endswith("Left") else n[:-5] + right if n.endswith("Right") else n
 
 
 def euler(m):
