@@ -189,6 +189,23 @@ impl Out {
         }
     }
 
+    pub fn set_budget(&mut self, ms: f32) {
+        self.budget_ms = ms;
+    }
+
+    /// Resumen para el panel de ajustes.
+    pub fn status(&self) -> String {
+        let mut v = Vec::new();
+        if self.spout.is_some() {
+            v.push("Spout".to_string());
+        }
+        let c = self.hub.clients.load(Ordering::Relaxed);
+        if c > 0 {
+            v.push(format!("navegador x{c}"));
+        }
+        format!("{} {}x{} (escala {:.2}, captura {:.1} ms)", if v.is_empty() { "en espera".into() } else { v.join(" + ") }, self.w, self.h, self.scale, self.ema_ms)
+    }
+
     pub fn active(&self) -> bool {
         self.spout.is_some() || self.hub.clients.load(Ordering::Relaxed) > 0
     }

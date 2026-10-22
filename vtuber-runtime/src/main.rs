@@ -6,6 +6,7 @@ mod spout;
 mod spring;
 mod stream;
 mod tracking;
+mod ui;
 mod vrm;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +28,8 @@ struct Gfx {
     renderer: gpu::Renderer,
     anim: anim::Animator,
     stream: Option<stream::Out>,
+    ui: ui::Ui,
+    ui_format: wgpu::TextureFormat,
     hidden: bool, // ocluida o minimizada: no se dibuja la ventana, pero las salidas Spout/stream siguen
 }
 
@@ -42,6 +45,8 @@ struct App {
     track: Option<tracking::Shared>,
     connected: bool,
     frame_time: Duration,
+    settings: ui::Settings,
+    fps_now: f32,
     gfx: Option<Gfx>,
     next_frame: Instant,
     stat_start: Instant,
@@ -68,6 +73,10 @@ impl ApplicationHandler for App {
                 renderer_bg = gpu::parse_bg("green");
             }
         }
+        let ui_format = config.format.remove_srgb_suffix();
+        if ui_format != config.format {
+            config.view_formats.push(ui_format);
+        }
         surface.configure(&device, &config);
         println!("subida a GPU:");
         let t = Instant::now();
@@ -91,16 +100,21 @@ impl ApplicationHandler for App {
                 None
             }
         });
-        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim, stream, hidden: false });
+        let ui = ui::Ui::new(&window, &device, ui_format);
+        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim, stream, ui, ui_format, hidden: false });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
         let Some(g) = self.gfx.as_mut() else { return };
+        if g.ui.event(&g.window, &ev) {
+            return;
+        }
         match ev {
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::KeyboardInput { event: KeyEvent { physical_key: PhysicalKey::Code(k), state: ElementState::Pressed, .. }, .. } => match k {
-                KeyCode::ArrowLeft => g.renderer.yaw -= 0.1,
-                KeyCode::ArrowRight => g.renderer.yaw += 0.1,
+                KeyCode::ArrowLeft => self.settings.yaw_deg -= 5.0,
+                KeyCode::ArrowRight => self.settings.yaw_deg += 5.0,
+                KeyCode::F1 => g.ui.visible = !g.ui.visible,
                 _ => {}
             },
             WindowEvent::Resized(s) if s.width > 0 && s.height > 0 => {
@@ -122,6 +136,9 @@ impl ApplicationHandler for App {
                 let view = frame.texture.create_view(&Default::default());
                 let mut enc = g.device.create_command_encoder(&Default::default());
                 g.renderer.render(&g.queue, &mut enc, &view, &g.depth, g.config.width as f32 / g.config.height as f32);
+                let ui_view = frame.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(g.ui_format), ..Default::default() });
+                let status = ui::Status { tracking: self.connected, fps: self.fps_now, output: g.stream.as_ref().map(|o| o.status()) };
+                g.ui.draw(&g.window, &g.device, &g.queue, &mut enc, &ui_view, [g.config.width, g.config.height], &mut self.settings, &status);
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
@@ -148,6 +165,13 @@ impl App {
     fn tick(&mut self) -> bool {
         let Some(g) = self.gfx.as_mut() else { return false };
         let t0 = Instant::now();
+        let st = &self.settings;
+        self.frame_time = Duration::from_secs_f32(1.0 / st.fps.max(1.0));
+        g.renderer.yaw = self.yaw + st.yaw_deg.to_radians();
+        (g.renderer.zoom, g.renderer.lift) = (st.zoom, st.lift);
+        if let Some(o) = g.stream.as_mut() {
+            o.set_budget(st.budget_ms);
+        }
         let time = self.start.elapsed().as_secs_f32();
         g.anim.idle(&self.model, time);
         let fresh = self
@@ -177,6 +201,7 @@ impl App {
         self.frames += 1;
         if self.stat_start.elapsed() >= Duration::from_secs(2) {
             let s = self.stat_start.elapsed().as_secs_f64();
+            self.fps_now = (self.frames as f64 / s) as f32;
             println!("{:.1} fps | {:.2} ms/frame en CPU+present{}", self.frames as f64 / s, self.busy.as_secs_f64() * 1000.0 / self.frames as f64, if visible { "" } else { " (ventana oculta)" });
             self.stat_start = Instant::now();
             self.frames = 0;
@@ -308,7 +333,10 @@ fn main() {
     let model = model::load(&path, arg("--max-tex").and_then(|v| v.parse().ok()).unwrap_or(0));
     println!("  total carga CPU: {:?}", t.elapsed());
     let bg = arg("--bg").map(|v| gpu::parse_bg(&v).expect("--bg: transparent, green, magenta, blue o #rrggbb"));
-    let yaw = model.front_yaw + arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
+    let yaw_cli = arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let model_front = model.front_yaw;
+    let budget_ms: f32 = arg("--budget").and_then(|v| v.parse().ok()).unwrap_or(6.0);
+    let yaw = model_front + yaw_cli.to_radians();
 
     if let Some(out) = arg("--shot") {
         let t = arg("--t").and_then(|v| v.parse().ok()).unwrap_or(0.0);
@@ -337,11 +365,13 @@ fn main() {
     });
     let mut app = App {
         stream_cfg,
-        budget_ms: arg("--budget").and_then(|v| v.parse().ok()).unwrap_or(6.0),
+        budget_ms,
         instance,
         adapter,
         model,
-        yaw,
+        yaw: model_front,
+        settings: ui::Settings { fps: fps as f32, budget_ms, yaw_deg: yaw_cli, zoom: 1.0, lift: 0.0 },
+        fps_now: 0.0,
         bg,
         start: now,
         track,

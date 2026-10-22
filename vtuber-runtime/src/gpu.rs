@@ -88,6 +88,8 @@ pub struct Renderer {
     center: glam::Vec3,
     height: f32,
     pub yaw: f32,
+    pub zoom: f32,
+    pub lift: f32, // desplazamiento vertical de la camara, en alturas del avatar
     pub bg: wgpu::Color, // fondo; alfa 0 = transparente
 }
 
@@ -272,7 +274,7 @@ impl Renderer {
             .collect();
 
         let (lo, hi) = m.bounds;
-        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
+        Self { vbuf, ibuf, globals, jbuf, morph, frame_bg, mat_bgs, pipes, outline_pipe, outlines, draws, center: (lo + hi) / 2.0, height: hi.y - lo.y, yaw: 0.0, zoom: 1.0, lift: 0.0, bg: wgpu::Color { r: 0.1, g: 0.12, b: 0.15, a: 1.0 } }
     }
 
     pub fn set_joints(&self, queue: &wgpu::Queue, mats: &[glam::Mat4]) {
@@ -291,9 +293,10 @@ impl Renderer {
     // Los globals se escriben con queue.write_buffer: dos renders con distinto aspecto deben ir en submits separados.
     pub fn render_with(&self, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, color: &wgpu::TextureView, depth: &wgpu::TextureView, aspect: f32, bg: wgpu::Color) {
         let fov = 30f32.to_radians();
-        let dist = self.height * 0.55 / (fov / 2.0).tan();
-        let eye = self.center + glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(0.0, 0.0, dist);
-        let vp = glam::camera::rh::proj::directx::perspective(fov, aspect, 0.05, 50.0) * glam::camera::rh::view::look_at_mat4(eye, self.center, glam::Vec3::Y);
+        let dist = self.height * 0.55 / (fov / 2.0).tan() / self.zoom;
+        let center = self.center + glam::Vec3::Y * self.lift * self.height;
+        let eye = center + glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(0.0, 0.0, dist);
+        let vp = glam::camera::rh::proj::directx::perspective(fov, aspect, 0.05, 50.0) * glam::camera::rh::view::look_at_mat4(eye, center, glam::Vec3::Y);
         let light = (glam::Mat3::from_rotation_y(self.yaw) * glam::Vec3::new(-0.4, 0.6, 0.7)).normalize();
         let mut u = [0f32; 24];
         u[..16].copy_from_slice(&vp.to_cols_array());
