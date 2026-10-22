@@ -1,4 +1,4 @@
-// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--spout nombre] [--stream-size WxH] [--stream-fps N]
+// Uso: vtuber-runtime [--list] [--gpu <texto>] [--fps N] [--vrm ruta] [--shot out.png] [--yaw grados] [--bench-load ruta] [--bg transparent|green|magenta|blue|#rrggbb] [--stream puerto] [--spout nombre] [--stream-size WxH] [--stream-fps N] [--budget ms] [--max-tex px] [--normal-priority]
 mod anim;
 mod gpu;
 mod model;
@@ -27,10 +27,12 @@ struct Gfx {
     renderer: gpu::Renderer,
     anim: anim::Animator,
     stream: Option<stream::Out>,
+    hidden: bool, // ocluida o minimizada: no se dibuja la ventana, pero las salidas Spout/stream siguen
 }
 
 struct App {
     stream_cfg: Option<(Option<u16>, Option<String>, (u32, u32), f64)>,
+    budget_ms: f32,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     model: model::Model,
@@ -77,7 +79,7 @@ impl ApplicationHandler for App {
         let depth = gpu::depth_view(&device, config.width, config.height);
         println!("  total subida: {:?}", t.elapsed());
         let anim = anim::Animator::new(&self.model);
-        let stream = self.stream_cfg.as_ref().and_then(|(port, spout, size, fps)| match stream::Out::new(&device, config.format, *size, *fps, *port, spout.as_deref()) {
+        let stream = self.stream_cfg.as_ref().and_then(|(port, spout, size, fps)| match stream::Out::new(&device, config.format, *size, *fps, self.budget_ms, *port, spout.as_deref()) {
             Ok(o) => {
                 if let Some(p) = port {
                     println!("fuente de navegador para OBS: http://127.0.0.1:{p}/ ({}x{} a {fps} fps, solo trabaja con alguien conectado)", size.0, size.1);
@@ -89,7 +91,7 @@ impl ApplicationHandler for App {
                 None
             }
         });
-        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim, stream });
+        self.gfx = Some(Gfx { window, surface, device, queue, config, depth, renderer, anim, stream, hidden: false });
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -107,25 +109,9 @@ impl ApplicationHandler for App {
                 g.surface.configure(&g.device, &g.config);
                 g.depth = gpu::depth_view(&g.device, s.width, s.height);
             }
+            WindowEvent::Occluded(o) => g.hidden = o,
             WindowEvent::RedrawRequested => {
                 let t0 = Instant::now();
-                let time = self.start.elapsed().as_secs_f32();
-                g.anim.idle(&self.model, time);
-                let fresh = self
-                    .track
-                    .as_ref()
-                    .and_then(|s| s.lock().unwrap().clone())
-                    .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
-                    .map(|(_, f)| f);
-                if fresh.is_some() != self.connected {
-                    self.connected = fresh.is_some();
-                    println!("{}", if self.connected { "tracking conectado" } else { "tracking perdido, animacion de prueba" });
-                }
-                match fresh {
-                    Some(f) => g.anim.apply_tracking(&self.model, &f),
-                    None => g.anim.demo_face(&self.model, time),
-                }
-                g.anim.apply(&self.model, &g.renderer, &g.queue);
                 let frame = match g.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     _ => {
@@ -139,18 +125,7 @@ impl ApplicationHandler for App {
                 g.queue.submit([enc.finish()]);
                 g.window.pre_present_notify();
                 g.queue.present(frame);
-                if let Some(o) = g.stream.as_mut().filter(|o| o.wanted()) {
-                    o.capture(&g.device, &g.queue, &g.renderer);
-                }
                 self.busy += t0.elapsed();
-                self.frames += 1;
-                if self.stat_start.elapsed() >= Duration::from_secs(2) {
-                    let s = self.stat_start.elapsed().as_secs_f64();
-                    println!("{:.1} fps | {:.2} ms/frame en CPU+present", self.frames as f64 / s, self.busy.as_secs_f64() * 1000.0 / self.frames as f64);
-                    self.stat_start = Instant::now();
-                    self.frames = 0;
-                    self.busy = Duration::ZERO;
-                }
             }
             _ => {}
         }
@@ -160,12 +135,54 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
         if now >= self.next_frame {
-            self.next_frame = (self.next_frame + self.frame_time).max(now);
-            if let Some(g) = &self.gfx {
-                g.window.request_redraw();
-            }
+            let idle = self.tick();
+            // sin ventana visible ni nadie leyendo las salidas basta con mantener vivo el tracking
+            self.next_frame = (self.next_frame + if idle { Duration::from_millis(100) } else { self.frame_time }).max(now);
         }
         el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+    }
+}
+
+impl App {
+    /// Anima y reparte el frame: ventana (si se ve) y salidas Spout/stream. Devuelve true si nadie lo necesita.
+    fn tick(&mut self) -> bool {
+        let Some(g) = self.gfx.as_mut() else { return false };
+        let t0 = Instant::now();
+        let time = self.start.elapsed().as_secs_f32();
+        g.anim.idle(&self.model, time);
+        let fresh = self
+            .track
+            .as_ref()
+            .and_then(|s| s.lock().unwrap().clone())
+            .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+            .map(|(_, f)| f);
+        if fresh.is_some() != self.connected {
+            self.connected = fresh.is_some();
+            println!("{}", if self.connected { "tracking conectado" } else { "tracking perdido, animacion de prueba" });
+        }
+        match fresh {
+            Some(f) => g.anim.apply_tracking(&self.model, &f),
+            None => g.anim.demo_face(&self.model, time),
+        }
+        g.anim.apply(&self.model, &g.renderer, &g.queue);
+        let visible = !g.hidden && !g.window.is_minimized().unwrap_or(false);
+        if visible {
+            g.window.request_redraw();
+        }
+        let sinks = g.stream.as_ref().is_some_and(|o| o.active());
+        if let Some(o) = g.stream.as_mut().filter(|o| o.wanted()) {
+            o.capture(&g.device, &g.queue, &g.renderer);
+        }
+        self.busy += t0.elapsed();
+        self.frames += 1;
+        if self.stat_start.elapsed() >= Duration::from_secs(2) {
+            let s = self.stat_start.elapsed().as_secs_f64();
+            println!("{:.1} fps | {:.2} ms/frame en CPU+present{}", self.frames as f64 / s, self.busy.as_secs_f64() * 1000.0 / self.frames as f64, if visible { "" } else { " (ventana oculta)" });
+            self.stat_start = Instant::now();
+            self.frames = 0;
+            self.busy = Duration::ZERO;
+        }
+        !visible && !sinks
     }
 }
 
@@ -237,11 +254,35 @@ fn shot(adapter: &wgpu::Adapter, model: &model::Model, yaw: f32, bg: Option<wgpu
     println!("guardado {out}");
 }
 
+// Baja la prioridad de CPU y de planificacion de GPU del proceso para ceder ante el juego.
+fn lower_priority() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(h: isize, class: u32) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(h: isize, class: i32) -> i32;
+    }
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+    const D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL: i32 = 1;
+    unsafe {
+        let me = GetCurrentProcess();
+        let cpu = SetPriorityClass(me, BELOW_NORMAL_PRIORITY_CLASS) != 0;
+        let gpu = D3DKMTSetProcessSchedulingPriorityClass(me, D3DKMT_SCHEDULINGPRIORITYCLASS_BELOW_NORMAL);
+        println!("prioridad baja: CPU {}, GPU {}", if cpu { "ok" } else { "fallo" }, if gpu == 0 { "ok".into() } else { format!("fallo (NTSTATUS {gpu:#x})") });
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arg = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     if let Some(p) = arg("--bench-load") {
         return vrm::bench(&p);
+    }
+    if !args.iter().any(|a| a == "--normal-priority") {
+        lower_priority();
     }
     let fps: f64 = arg("--fps").and_then(|v| v.parse().ok()).unwrap_or(60.0);
 
@@ -264,7 +305,7 @@ fn main() {
     let path = arg("--vrm").expect("falta --vrm <ruta>");
     println!("cargar VRM:");
     let t = Instant::now();
-    let model = model::load(&path);
+    let model = model::load(&path, arg("--max-tex").and_then(|v| v.parse().ok()).unwrap_or(0));
     println!("  total carga CPU: {:?}", t.elapsed());
     let bg = arg("--bg").map(|v| gpu::parse_bg(&v).expect("--bg: transparent, green, magenta, blue o #rrggbb"));
     let yaw = model.front_yaw + arg("--yaw").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0).to_radians();
@@ -296,6 +337,7 @@ fn main() {
     });
     let mut app = App {
         stream_cfg,
+        budget_ms: arg("--budget").and_then(|v| v.parse().ok()).unwrap_or(6.0),
         instance,
         adapter,
         model,

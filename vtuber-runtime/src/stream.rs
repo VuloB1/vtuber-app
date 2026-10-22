@@ -54,20 +54,58 @@ fn handle(mut s: TcpStream, hub: &Hub) -> std::io::Result<()> {
 /// Lado GPU: render fuera de pantalla con fondo transparente, lectura a CPU y envio al hilo que codifica.
 pub struct Out {
     hub: Arc<Hub>,
+    format: wgpu::TextureFormat,
     tex: wgpu::Texture,
     depth: wgpu::TextureView,
     buf: wgpu::Buffer,
+    base: (u32, u32),
     w: u32,
     h: u32,
     pitch: u32,
     every: Duration,
     last: Instant,
-    tx: mpsc::SyncSender<Vec<u8>>,
+    tx: mpsc::SyncSender<(Vec<u8>, u32, u32)>,
     spout: Option<crate::spout::Sender>,
+    // resolucion dinamica: `scale` sobre `base`, guiada por lo que tarda la GPU en devolver cada captura
+    scale: f32,
+    budget_ms: f32,
+    ema_ms: f32,
+    adjusted: Instant,
+}
+
+/// Siguiente escala segun el tiempo medio de captura: baja rapido si se pasa del presupuesto y sube despacio si sobra holgura.
+fn next_scale(scale: f32, ema_ms: f32, budget_ms: f32) -> f32 {
+    if budget_ms <= 0.0 {
+        scale
+    } else if ema_ms > budget_ms {
+        (scale * 0.85).max(MIN_SCALE)
+    } else if ema_ms < budget_ms * 0.4 {
+        (scale * 1.1).min(1.0)
+    } else {
+        scale
+    }
+}
+
+const MIN_SCALE: f32 = 0.5;
+
+fn alloc(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView, wgpu::Buffer, u32) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (pitch * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    (tex, crate::gpu::depth_view(device, w, h), buf, pitch)
 }
 
 impl Out {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (w, h): (u32, u32), fps: f64, port: Option<u16>, spout: Option<&str>) -> std::io::Result<Self> {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, (w, h): (u32, u32), fps: f64, budget_ms: f32, port: Option<u16>, spout: Option<&str>) -> std::io::Result<Self> {
         let listener = port.map(|p| TcpListener::bind(("127.0.0.1", p))).transpose()?;
         let hub = Arc::new(Hub { latest: Mutex::new((0, None)), cv: Condvar::new(), clients: AtomicUsize::new(0) });
         let h2 = hub.clone();
@@ -87,10 +125,10 @@ impl Out {
             println!("{}", if s.is_some() { format!("emisor Spout '{n}' activo") } else { "no se pudo abrir el emisor Spout".into() });
             s
         });
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, u32, u32)>(1);
         let h3 = hub.clone();
         std::thread::spawn(move || {
-            for raw in rx {
+            for (raw, w, h) in rx {
                 let jpg = Arc::new(encode(&raw, w, h, bgra));
                 let mut l = h3.latest.lock().unwrap();
                 *l = (l.0 + 1, Some(jpg));
@@ -98,34 +136,19 @@ impl Out {
                 h3.cv.notify_all();
             }
         });
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let pitch = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: (pitch * h) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Ok(Self { hub, tex, depth: crate::gpu::depth_view(device, w, h), buf, w, h, pitch, every: Duration::from_secs_f64(1.0 / fps), last: Instant::now(), tx, spout })
+        let (tex, depth, buf, pitch) = alloc(device, format, w, h);
+        Ok(Self { hub, format, tex, depth, buf, base: (w, h), w, h, pitch, every: Duration::from_secs_f64(1.0 / fps), last: Instant::now(), tx, spout, scale: 1.0, budget_ms, ema_ms: 0.0, adjusted: Instant::now() })
     }
 
     /// Hay alguien mirando y toca un frame nuevo.
     pub fn wanted(&self) -> bool {
-        (self.spout.is_some() || self.hub.clients.load(Ordering::Relaxed) > 0) && self.last.elapsed() >= self.every
+        self.active() && self.last.elapsed() >= self.every
     }
 
     // shortcut: espera a la GPU en cada captura (poll bloqueante); si molesta con un juego, pasar a doble buffer y leer el frame anterior.
     pub fn capture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, r: &Renderer) {
-        self.last = Instant::now();
+        let t0 = Instant::now();
+        self.last = t0;
         let mut enc = device.create_command_encoder(&Default::default());
         let clear = wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
         r.render_with(queue, &mut enc, &self.tex.create_view(&Default::default()), &self.depth, self.w as f32 / self.h as f32, clear);
@@ -149,8 +172,25 @@ impl Out {
             sp.send(&raw, self.w, self.h);
         }
         if self.hub.clients.load(Ordering::Relaxed) > 0 {
-            let _ = self.tx.try_send(raw); // si el codificador va atrasado se descarta el frame
+            let _ = self.tx.try_send((raw, self.w, self.h)); // si el codificador va atrasado se descarta el frame
         }
+        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.ema_ms = if self.ema_ms == 0.0 { ms } else { 0.8 * self.ema_ms + 0.2 * ms };
+        if self.adjusted.elapsed() >= Duration::from_secs(2) {
+            self.adjusted = Instant::now();
+            let s = next_scale(self.scale, self.ema_ms, self.budget_ms);
+            if s != self.scale {
+                self.scale = s;
+                self.w = ((self.base.0 as f32 * s) as u32).max(64) & !1;
+                self.h = ((self.base.1 as f32 * s) as u32).max(64) & !1;
+                (self.tex, self.depth, self.buf, self.pitch) = alloc(device, self.format, self.w, self.h);
+                println!("resolucion de salida: {}x{} (escala {:.2}, captura {:.1} ms)", self.w, self.h, s, self.ema_ms);
+            }
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.spout.is_some() || self.hub.clients.load(Ordering::Relaxed) > 0
     }
 }
 
@@ -170,6 +210,16 @@ fn encode(raw: &[u8], w: u32, h: u32, bgra: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn escala_dinamica() {
+        use super::next_scale as n;
+        assert_eq!(n(1.0, 9.0, 6.0), 0.85); // pasado de presupuesto: baja
+        assert_eq!(n(0.5, 50.0, 6.0), 0.5); // nunca por debajo del minimo
+        assert!(n(0.5, 1.0, 6.0) > 0.5 && n(1.0, 1.0, 6.0) == 1.0); // holgura: sube hasta 1
+        assert_eq!(n(0.8, 4.0, 6.0), 0.8); // zona intermedia: estable
+        assert_eq!(n(1.0, 99.0, 0.0), 1.0); // 0 desactiva
+    }
+
     #[test]
     fn apila_color_y_alfa() {
         let raw = [10, 20, 30, 255, 10, 20, 30, 0]; // 2x1: opaco y transparente, RGBA

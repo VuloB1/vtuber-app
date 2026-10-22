@@ -142,7 +142,8 @@ fn mip_chain(img: image::RgbaImage) -> Image {
     Image { width, height, mips }
 }
 
-pub fn load(path: &str) -> Model {
+/// `max_tex`: lado maximo de las texturas (0 = sin tope); reduce VRAM y tiempo de subida.
+pub fn load(path: &str, max_tex: u32) -> Model {
     let t = Instant::now();
     let data = std::fs::read(path).expect("no se pudo leer el VRM");
     println!("  leer archivo ({} MB): {:?}", data.len() / 1_000_000, t.elapsed());
@@ -162,7 +163,13 @@ pub fn load(path: &str) -> Model {
         .map(|im| {
             let gltf::image::Source::View { view, .. } = im.source() else { panic!("imagen externa no soportada") };
             let bytes = &blob[view.offset()..view.offset() + view.length()];
-            mip_chain(image::load_from_memory(bytes).expect("textura invalida").to_rgba8())
+            let mut img = image::load_from_memory(bytes).expect("textura invalida").to_rgba8();
+            let side = img.width().max(img.height());
+            if max_tex > 0 && side > max_tex {
+                let k = max_tex as f32 / side as f32;
+                img = image::imageops::resize(&img, ((img.width() as f32 * k) as u32).max(1), ((img.height() as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle);
+            }
+            mip_chain(img)
         })
         .collect();
     println!("  decodificar {} texturas + mipmaps: {:?}", images.len(), t.elapsed());
