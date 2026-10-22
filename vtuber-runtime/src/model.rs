@@ -91,6 +91,8 @@ pub struct Material {
     pub rim: [f32; 3],
     pub rim_power: f32,
     pub rim_lift: f32,
+    pub normal_image: Option<usize>,
+    pub normal_scale: f32,
 }
 
 /// Imagen RGBA8 con su cadena de mipmaps (nivel 0 primero).
@@ -98,6 +100,7 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub mips: Vec<Vec<u8>>,
+    pub linear: bool, // datos (mapa de normales), no color: se sube sin sRGB
 }
 
 pub struct Model {
@@ -117,7 +120,7 @@ pub struct Model {
 }
 
 // shortcut: mip por caja 2x2 en espacio sRGB, no lineal; mejorar si se nota en texturas oscuras.
-fn mip_chain(img: image::RgbaImage) -> Image {
+fn mip_chain(img: image::RgbaImage, linear: bool) -> Image {
     let (width, height) = img.dimensions();
     let mut mips = vec![img.into_raw()];
     let (mut w, mut h) = (width as usize, height as usize);
@@ -139,7 +142,78 @@ fn mip_chain(img: image::RgbaImage) -> Image {
         w = nw;
         h = nh;
     }
-    Image { width, height, mips }
+    Image { width, height, mips, linear }
+}
+
+/// Nombre preset de VRM 1.0 -> el equivalente de VRM 0.x que usan el tracking y las animaciones.
+fn preset0(p: &str) -> &str {
+    match p {
+        "aa" => "a",
+        "ih" => "i",
+        "ou" => "u",
+        "ee" => "e",
+        "oh" => "o",
+        "happy" => "joy",
+        "sad" => "sorrow",
+        "relaxed" => "fun",
+        "blinkLeft" => "blink_l",
+        "blinkRight" => "blink_r",
+        o => o,
+    }
+}
+
+// shortcut: solo morphTargetBinds; se ignoran materialColorBinds, textureTransformBinds, isBinary y overrides de parpadeo/mirada.
+fn expressions1(e: &serde_json::Value, mesh_of: impl Fn(usize) -> Option<usize>) -> Vec<Expression> {
+    let mut out = Vec::new();
+    for (group, is_preset) in [("preset", true), ("custom", false)] {
+        for (name, x) in e[group].as_object().into_iter().flatten() {
+            let binds = x["morphTargetBinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| Some((mesh_of(b["node"].as_u64()? as usize)?, b["index"].as_u64()? as usize, b["weight"].as_f64()? as f32)))
+                .collect();
+            out.push(Expression { name: name.clone(), preset: if is_preset { preset0(name).to_string() } else { String::new() }, binds });
+        }
+    }
+    out
+}
+
+/// Material VRMC_materials_mtoon (VRM 1.0). El contorno viene en metros; Material lo guarda en cm.
+// shortcut: sin matcap, rimMultiplyTexture, uvAnimation ni KHR_texture_transform.
+fn mtoon1(mt: &serde_json::Value, g: &gltf::Gltf, m: gltf::Material, base: [f32; 4], image: Option<usize>) -> Material {
+    let f = |k: &str, d: f32| mt[k].as_f64().map_or(d, |x| x as f32);
+    let v3 = |k: &str, d: [f32; 3]| mt[k].as_array().filter(|a| a.len() >= 3).map_or(d, |a| [0, 1, 2].map(|i| a[i].as_f64().unwrap_or(0.0) as f32));
+    let img = |k: &str| mt[k]["index"].as_u64().and_then(|t| g.document.textures().nth(t as usize)).map(|t| t.source().index());
+    let normal = m.normal_texture();
+    Material {
+        base,
+        shade: v3("shadeColorFactor", [1.0; 3]),
+        image,
+        alpha_mode: match m.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => 0,
+            gltf::material::AlphaMode::Mask => 1,
+            gltf::material::AlphaMode::Blend => 2,
+        },
+        cutoff: m.alpha_cutoff().unwrap_or(0.5),
+        double_sided: m.double_sided(),
+        shade_image: img("shadeMultiplyTexture"),
+        shift: f("shadingShiftFactor", 0.0),
+        toony: f("shadingToonyFactor", 0.9),
+        outline_width: f("outlineWidthFactor", 0.0) * 100.0,
+        outline_mode: match mt["outlineWidthMode"].as_str() {
+            Some("worldCoordinates") => 1,
+            Some("screenCoordinates") => 2,
+            _ => 0,
+        },
+        outline_color: v3("outlineColorFactor", [0.0; 3]),
+        emission: m.emissive_factor(),
+        rim: v3("parametricRimColorFactor", [0.0; 3]),
+        rim_power: f("parametricRimFresnelPowerFactor", 5.0),
+        rim_lift: f("parametricRimLiftFactor", 0.0),
+        normal_image: normal.as_ref().and_then(|n| g.document.textures().nth(n.texture().index())).map(|t| t.source().index()),
+        normal_scale: normal.map_or(1.0, |n| n.scale()),
+    }
 }
 
 /// `max_tex`: lado maximo de las texturas (0 = sin tope); reduce VRAM y tiempo de subida.
@@ -155,6 +229,16 @@ pub fn load(path: &str, max_tex: u32) -> Model {
     let ext: serde_json::Value = serde_json::from_slice(&data[20..20 + json_len]).unwrap();
     println!("  parsear JSON: {:?}", t.elapsed());
 
+    // imagenes que son mapas de normales (glTF normalTexture y _BumpMap de MToon 0.x): se tratan como datos lineales
+    let img_of = |tex: usize| g.document.textures().nth(tex).map(|t| t.source().index());
+    let mut normal_imgs = std::collections::HashSet::new();
+    for m in g.document.materials() {
+        normal_imgs.extend(m.normal_texture().and_then(|n| img_of(n.texture().index())));
+    }
+    for m in ext["extensions"]["VRM"]["materialProperties"].as_array().into_iter().flatten() {
+        normal_imgs.extend(m["textureProperties"]["_BumpMap"].as_u64().and_then(|t| img_of(t as usize)));
+    }
+
     // texturas: todas en paralelo, con mipmaps
     let t = Instant::now();
     let docs: Vec<_> = g.document.images().collect();
@@ -169,7 +253,7 @@ pub fn load(path: &str, max_tex: u32) -> Model {
                 let k = max_tex as f32 / side as f32;
                 img = image::imageops::resize(&img, ((img.width() as f32 * k) as u32).max(1), ((img.height() as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle);
             }
-            mip_chain(img)
+            mip_chain(img, normal_imgs.contains(&im.index()))
         })
         .collect();
     println!("  decodificar {} texturas + mipmaps: {:?}", images.len(), t.elapsed());
@@ -192,8 +276,14 @@ pub fn load(path: &str, max_tex: u32) -> Model {
                     .map(|a| [0, 1, 2].map(|k| a[k].as_f64().unwrap_or(0.5) as f32))
                     .unwrap_or(d)
             };
-            let tex = |k: &str| prop("textureProperties", k).and_then(|x| x.as_u64()).and_then(|t| g.document.textures().nth(t as usize)).map(|t| t.source().index());
+            let tex = |k: &str| prop("textureProperties", k).and_then(|x| x.as_u64()).and_then(|t| img_of(t as usize));
+            let mt = &ext["materials"][i]["extensions"]["VRMC_materials_mtoon"];
+            if mt.is_object() {
+                return mtoon1(mt, &g, m, base, pbr.base_color_texture().map(|t| t.texture().source().index()));
+            }
             Material {
+                normal_image: m.normal_texture().and_then(|n| img_of(n.texture().index())).or_else(|| tex("_BumpMap")),
+                normal_scale: m.normal_texture().map_or_else(|| fl("_BumpScale", 1.0), |n| n.scale()),
                 base,
                 shade: vec3("_ShadeColor", [base[0] * 0.6, base[1] * 0.6, base[2] * 0.6]),
                 shade_image: tex("_ShadeTexture"),
@@ -267,35 +357,46 @@ pub fn load(path: &str, max_tex: u32) -> Model {
         total += j.len() as u32;
     }
 
-    // humanoide y expresiones (VRM 0.x)
+    // humanoide y expresiones: VRM 0.x (extension VRM) o 1.0 (VRMC_vrm)
     let vrm = &ext["extensions"]["VRM"];
+    let vrm1 = &ext["extensions"]["VRMC_vrm"];
     let mut human = std::collections::HashMap::new();
-    if let Some(bones) = vrm["humanoid"]["humanBones"].as_array() {
-        for b in bones {
-            if let (Some(name), Some(node)) = (b["bone"].as_str(), b["node"].as_u64()) {
-                human.insert(name.to_string(), node as usize);
+    let exprs: Vec<Expression>;
+    if vrm1.is_object() {
+        for (name, b) in vrm1["humanoid"]["humanBones"].as_object().into_iter().flatten() {
+            if let Some(node) = b["node"].as_u64() {
+                human.insert(name.clone(), node as usize);
             }
         }
+        exprs = expressions1(&vrm1["expressions"], |node| nodes.get(node).and_then(|n| n.mesh()).map(|m| m.index()));
+    } else {
+        if let Some(bones) = vrm["humanoid"]["humanBones"].as_array() {
+            for b in bones {
+                if let (Some(name), Some(node)) = (b["bone"].as_str(), b["node"].as_u64()) {
+                    human.insert(name.to_string(), node as usize);
+                }
+            }
+        }
+        exprs = vrm["blendShapeMaster"]["blendShapeGroups"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|e| Expression {
+                        name: e["name"].as_str().unwrap_or("").to_string(),
+                        preset: e["presetName"].as_str().unwrap_or("").to_string(),
+                        binds: e["binds"]
+                            .as_array()
+                            .map(|b| {
+                                b.iter()
+                                    .filter_map(|b| Some((b["mesh"].as_u64()? as usize, b["index"].as_u64()? as usize, b["weight"].as_f64()? as f32 / 100.0)))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
-    let exprs: Vec<Expression> = vrm["blendShapeMaster"]["blendShapeGroups"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|e| Expression {
-                    name: e["name"].as_str().unwrap_or("").to_string(),
-                    preset: e["presetName"].as_str().unwrap_or("").to_string(),
-                    binds: e["binds"]
-                        .as_array()
-                        .map(|b| {
-                            b.iter()
-                                .filter_map(|b| Some((b["mesh"].as_u64()? as usize, b["index"].as_u64()? as usize, b["weight"].as_f64()? as f32 / 100.0)))
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
 
     let (mut verts, mut indices, mut prims) = (Vec::new(), Vec::<u32>::new(), Vec::new());
     let mut rigid = Vec::new();
@@ -383,7 +484,29 @@ pub fn load(path: &str, max_tex: u32) -> Model {
         lo = lo.min(p);
         hi = hi.max(p);
     }
-    let front_yaw = if vrm.is_object() { std::f32::consts::PI } else { 0.0 };
-    let springs = crate::spring::Springs::new(&rig, vrm);
+    // VRM 0.x mira a -Z y VRM 1.0 a +Z
+    let front_yaw = if vrm1.is_object() || !vrm.is_object() { 0.0 } else { std::f32::consts::PI };
+    let springs = if vrm1.is_object() { crate::spring::Springs::new_vrm1(&rig, &ext["extensions"]["VRMC_springBone"]) } else { crate::spring::Springs::new(&rig, vrm) };
     Model { verts, indices, prims, mats, images, rig, exprs, springs, mesh_prims, joint_mats, bounds: (lo, hi), front_yaw }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expresiones_vrm1_a_nombres_0x() {
+        let j: serde_json::Value = serde_json::from_str(
+            r#"{"preset":{"aa":{"morphTargetBinds":[{"node":3,"index":2,"weight":1.0}]},"blinkLeft":{"morphTargetBinds":[]}},
+                "custom":{"jawOpen":{"morphTargetBinds":[{"node":9,"index":0,"weight":0.5}]}}}"#,
+        )
+        .unwrap();
+        let e = expressions1(&j, |n| (n == 3).then_some(7)); // el nodo 9 no tiene malla: se descarta el bind
+        let by = |n: &str| e.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(by("aa").preset, "a");
+        assert_eq!(by("aa").binds, vec![(7, 2, 1.0)]);
+        assert_eq!(by("blinkLeft").preset, "blink_l");
+        assert_eq!(by("jawOpen").preset, "");
+        assert!(by("jawOpen").binds.is_empty());
+    }
 }

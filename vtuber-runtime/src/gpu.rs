@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 
 const SHADER: &str = r#"
 struct Globals { view_proj: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> };
-// params: cutoff, modo alfa, tiene_textura, tiene_textura_sombra; toon: shift, toony, ancho contorno, modo contorno; rim: rgb, potencia; misc: rim_lift
+// params: cutoff, modo alfa, tiene_textura, tiene_textura_sombra; toon: shift, toony, ancho contorno, modo contorno; rim: rgb, potencia; misc: rim_lift, tiene_normal, escala_normal
 struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f32>, ocol: vec4<f32>, emi: vec4<f32>, rim: vec4<f32>, misc: vec4<f32> };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> joints: array<mat4x4<f32>>;
@@ -14,6 +14,7 @@ struct Mat { base: vec4<f32>, shade: vec4<f32>, params: vec4<f32>, toon: vec4<f3
 @group(1) @binding(1) var tex: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
 @group(1) @binding(3) var shade_tex: texture_2d<f32>;
+@group(1) @binding(4) var norm_tex: texture_2d<f32>;
 
 struct VIn {
     @location(0) pos: vec3<f32>, @location(1) nor: vec3<f32>, @location(2) uv: vec2<f32>,
@@ -45,10 +46,28 @@ fn skinned(v: VIn, outline: bool) -> VOut {
 @fragment fn fs(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var t = vec4<f32>(1.0);
     if (m.params.z > 0.5) { t = textureSample(tex, samp, i.uv); }
+    var nm = vec3<f32>(0.5, 0.5, 1.0);
+    if (m.misc.y > 0.5) { nm = textureSample(norm_tex, samp, i.uv).xyz; }
+    let dpx = dpdx(i.wpos);
+    let dpy = dpdy(i.wpos);
+    let duvx = dpdx(i.uv);
+    let duvy = dpdy(i.uv);
     let a = m.base.a * t.a;
     if (m.params.y > 0.5 && m.params.y < 1.5 && a < m.params.x) { discard; }
     var n = normalize(i.nor);
     if (!front) { n = -n; }
+    // shortcut: tangentes por derivadas de pantalla (como el visor de referencia de glTF), no del atributo TANGENT; mejorar si se ven costuras en UV espejadas.
+    if (m.misc.y > 0.5) {
+        let det = duvx.x * duvy.y - duvy.x * duvx.y;
+        if (abs(det) > 1e-20) {
+            let t0 = (duvy.y * dpx - duvx.y * dpy) / det;
+            var tg = normalize(t0 - n * dot(n, t0));
+            if (!front) { tg = -tg; }
+            let bt = cross(n, tg);
+            let tn = nm * 2.0 - 1.0;
+            n = normalize(tg * (tn.x * m.misc.z) + bt * (tn.y * m.misc.z) + n * tn.z);
+        }
+    }
     // shortcut: terminador estilo MToon 1.0 (linearstep(-w, w, dot + shift)) aplicado a los parametros 0.x; el signo de shift y el ancho no estan contrastados con UniVRM.
     let w = max(1.0 - m.toon.y, 0.001);
     let lit = smoothstep(-w, w, dot(n, g.light.xyz) + m.toon.x);
@@ -127,8 +146,8 @@ impl Renderer {
         println!("  buffers a GPU: {:?}", t.elapsed());
 
         let t = Instant::now();
-        let white = upload_image(device, queue, 1, 1, &[vec![255; 4]]);
-        let textures: Vec<_> = m.images.iter().map(|i| upload_image(device, queue, i.width, i.height, &i.mips)).collect();
+        let white = upload_image(device, queue, 1, 1, &[vec![255; 4]], true);
+        let textures: Vec<_> = m.images.iter().map(|i| upload_image(device, queue, i.width, i.height, &i.mips, !i.linear)).collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -156,6 +175,7 @@ impl Renderer {
                 bgl(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
                 bgl(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), wgpu::ShaderStages::FRAGMENT),
                 bgl(3, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
+                bgl(4, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -177,7 +197,7 @@ impl Renderer {
                     b, s,
                     [mat.cutoff, mat.alpha_mode as f32, mat.image.is_some() as u32 as f32, mat.shade_image.is_some() as u32 as f32],
                     [mat.shift, mat.toony, mat.outline_width, mat.outline_mode as f32],
-                    o, e, rm, [mat.rim_lift, 0.0, 0.0, 0.0],
+                    o, e, rm, [mat.rim_lift, mat.normal_image.is_some() as u32 as f32, mat.normal_scale, 0.0],
                 ].iter().enumerate() {
                     u[k * 4..k * 4 + 4].copy_from_slice(v);
                 }
@@ -188,6 +208,7 @@ impl Renderer {
                 });
                 let view = mat.image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 let shade_view = mat.shade_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
+                let normal_view = mat.normal_image.map(|i| &textures[i]).unwrap_or(&white).create_view(&Default::default());
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
                     layout: &mat_layout,
@@ -196,6 +217,7 @@ impl Renderer {
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
                         wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
                         wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&shade_view) },
+                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&normal_view) },
                     ],
                 })
             })
@@ -358,14 +380,14 @@ fn bgl(binding: u32, ty: wgpu::BindingType, visibility: wgpu::ShaderStages) -> w
     wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
 }
 
-fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, mips: &[Vec<u8>]) -> wgpu::Texture {
+fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, mips: &[Vec<u8>], srgb: bool) -> wgpu::Texture {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });

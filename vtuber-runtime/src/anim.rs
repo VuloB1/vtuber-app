@@ -15,6 +15,7 @@ pub struct Animator {
     perfect_sync: bool,
     springs: crate::spring::Springs,
     last_t: std::time::Instant,
+    flip: bool, // modelo que mira a +Z (VRM 1.0): las poses calibradas para VRM 0.x se reflejan
 }
 
 impl Animator {
@@ -36,6 +37,7 @@ impl Animator {
             perfect_sync: by_name.contains_key("jawopen"),
             springs: m.springs.clone(),
             last_t: std::time::Instant::now(),
+            flip: m.front_yaw == 0.0,
             by_name,
         }
     }
@@ -52,6 +54,8 @@ impl Animator {
     /// Rotacion extra sobre el reposo para un hueso humanoide (nombres VRM: "head", "leftUpperArm"...).
     pub fn set_bone(&mut self, m: &Model, bone: &str, q: Quat, alpha: f32) {
         if let Some(&n) = m.rig.human.get(bone) {
+            // girar el modelo 180 grados en Y equivale a conjugar la rotacion: (x, y, z, w) -> (-x, y, -z, w)
+            let q = if self.flip { Quat::from_xyzw(-q.x, q.y, -q.z, q.w) } else { q };
             self.pose[n] = self.pose[n].slerp(q, alpha);
         }
     }

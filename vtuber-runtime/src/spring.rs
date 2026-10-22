@@ -2,13 +2,28 @@
 use crate::model::Rig;
 use glam::{Mat4, Quat, Vec3};
 
+/// Collider esferico, o capsula si hay `tail` (VRM 1.0); ambos en el espacio local de `node`.
+#[derive(Clone)]
+struct Col {
+    node: usize,
+    off: Vec3,
+    r: f32,
+    tail: Option<Vec3>,
+}
+
+fn closest_on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
+    let ab = b - a;
+    let t = if ab.length_squared() > 1e-12 { ((p - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+    a + ab * t
+}
+
 #[derive(Clone)]
 struct Group {
     stiffness: f32,
     gravity: Vec3, // direccion * potencia
     drag: f32,
     hit: f32,
-    colliders: Vec<(usize, Vec3, f32)>, // nodo, desplazamiento, radio
+    colliders: Vec<Col>,
 }
 
 #[derive(Clone)]
@@ -39,13 +54,13 @@ impl Springs {
     pub fn new(rig: &Rig, vrm: &serde_json::Value) -> Self {
         let sec = &vrm["secondaryAnimation"];
         let v3 = |v: &serde_json::Value| Vec3::new(v["x"].as_f64().unwrap_or(0.0) as f32, v["y"].as_f64().unwrap_or(0.0) as f32, v["z"].as_f64().unwrap_or(0.0) as f32);
-        let cgroups: Vec<Vec<(usize, Vec3, f32)>> = sec["colliderGroups"]
+        let cgroups: Vec<Vec<Col>> = sec["colliderGroups"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|g| {
                         let node = g["node"].as_u64().unwrap_or(0) as usize;
-                        g["colliders"].as_array().map_or(vec![], |c| c.iter().map(|c| (node, v3(&c["offset"]), c["radius"].as_f64().unwrap_or(0.0) as f32)).collect())
+                        g["colliders"].as_array().map_or(vec![], |c| c.iter().map(|c| Col { node, off: v3(&c["offset"]), r: c["radius"].as_f64().unwrap_or(0.0) as f32, tail: None }).collect())
                     })
                     .collect()
             })
@@ -76,6 +91,62 @@ impl Springs {
         Self { groups, bones, ready: false }
     }
 
+    /// VRMC_springBone (VRM 1.0): cadenas de joints; cada joint se mueve hacia el siguiente de la lista.
+    // shortcut: ignora `center`; el ultimo joint de cada cadena solo sirve de punta, no se simula.
+    pub fn new_vrm1(rig: &Rig, sb: &serde_json::Value) -> Self {
+        let f = |v: &serde_json::Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
+        let v3 = |v: &serde_json::Value, d: Vec3| v.as_array().filter(|a| a.len() >= 3).map_or(d, |a| Vec3::new(f(&a[0], 0.0), f(&a[1], 0.0), f(&a[2], 0.0)));
+        let cols: Vec<Col> = sb["colliders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let cap = &c["shape"]["capsule"];
+                let (sh, tail) = if cap.is_object() { (cap, Some(v3(&cap["tail"], Vec3::ZERO))) } else { (&c["shape"]["sphere"], None) };
+                Col { node: c["node"].as_u64().unwrap_or(0) as usize, off: v3(&sh["offset"], Vec3::ZERO), r: f(&sh["radius"], 0.0), tail }
+            })
+            .collect();
+        let cgroups: Vec<Vec<Col>> = sb["colliderGroups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|g| g["colliders"].as_array().into_iter().flatten().filter_map(|i| cols.get(i.as_u64()? as usize)).cloned().collect())
+            .collect();
+        let mut rest = Vec::new();
+        rig.world(&vec![Quat::IDENTITY; rig.nodes.len()], &mut rest);
+        let (mut groups, mut bones) = (Vec::new(), Vec::new());
+        for spring in sb["springs"].as_array().into_iter().flatten() {
+            let colliders: Vec<Col> = spring["colliderGroups"].as_array().into_iter().flatten().filter_map(|i| cgroups.get(i.as_u64()? as usize)).flatten().cloned().collect();
+            let joints: Vec<&serde_json::Value> = spring["joints"].as_array().into_iter().flatten().collect();
+            for pair in joints.windows(2) {
+                let (Some(a), Some(b)) = (pair[0]["node"].as_u64().map(|n| n as usize), pair[1]["node"].as_u64().map(|n| n as usize)) else { continue };
+                if a >= rig.nodes.len() || b >= rig.nodes.len() {
+                    continue;
+                }
+                let j = pair[0];
+                groups.push(Group {
+                    stiffness: f(&j["stiffness"], 1.0),
+                    gravity: v3(&j["gravityDir"], Vec3::NEG_Y).normalize_or_zero() * f(&j["gravityPower"], 0.0),
+                    drag: f(&j["dragForce"], 0.5),
+                    hit: f(&j["hitRadius"], 0.0),
+                    colliders: colliders.clone(),
+                });
+                let axis = rest[a].inverse().transform_point3(rest[b].w_axis.truncate());
+                bones.push(Bone { node: a, group: groups.len() - 1, axis, len: 0.0, cur: Vec3::ZERO, prev: Vec3::ZERO });
+            }
+        }
+        let depth = |mut n: usize| {
+            let mut d = 0;
+            while let Some(p) = rig.nodes[n].parent {
+                n = p;
+                d += 1;
+            }
+            d
+        };
+        bones.sort_by_key(|b| depth(b.node)); // padres antes que hijos aunque los springs vengan desordenados
+        Self { groups, bones, ready: false }
+    }
+
     /// Simula un frame y deja la rotacion resultante de cada hueso en `pose`.
     // shortcut: ignora `center` y la escala de los nodos; los hijos no-spring de un hueso spring se ajustan al recalcular las matrices.
     pub fn update(&mut self, rig: &Rig, pose: &mut [Quat], dt: f32) {
@@ -100,9 +171,11 @@ impl Springs {
             }
             let g = &self.groups[b.group];
             let mut next = step(head, b.cur, b.prev, rest_dir, b.len, g, dt);
-            for &(cn, off, r) in &g.colliders {
-                let c = world[cn].transform_point3(off);
-                let d = next - c;
+            for col in &g.colliders {
+                let m = &world[col.node];
+                let a = m.transform_point3(col.off);
+                let c = col.tail.map_or(a, |t| closest_on_segment(a, m.transform_point3(t), next));
+                let (d, r) = (next - c, col.r);
                 if d.length() < r + g.hit {
                     next = c + d.normalize_or(Vec3::Y) * (r + g.hit);
                     next = head + (next - head).normalize_or(rest_dir) * b.len;
@@ -121,6 +194,14 @@ impl Springs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capsula_punto_mas_cercano() {
+        let (a, b) = (Vec3::ZERO, Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(closest_on_segment(a, b, Vec3::new(1.0, 1.0, 0.0)), Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(closest_on_segment(a, b, Vec3::new(1.0, 5.0, 0.0)), b); // se queda en el extremo
+        assert_eq!(closest_on_segment(a, a, Vec3::ONE), a); // segmento degenerado
+    }
 
     #[test]
     fn la_punta_cae_y_conserva_la_longitud() {
