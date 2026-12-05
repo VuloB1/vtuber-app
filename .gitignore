@@ -4,4 +4,5 @@ target/
 cache/
 tracker/.venv/
 tracker/*.task
+!tracker/face_landmarker.task
 __pycache__/
